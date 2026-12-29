@@ -217,6 +217,24 @@ tbody tr.flash td{background:#1c2f45!important;transition:background .35s}
     </div>
   </section>
 
+  <section class="sec" id="breadth-sec" style="display:none">
+    <div class="sec-head">
+      <h2>Market breadth</h2>
+      <span class="note" id="bnote"></span>
+    </div>
+    <p class="lede">The same 200&nbsp;DMA test, applied to the whole universe. <b>Above 200D</b>
+    is the usual breadth read (TradingView&nbsp;S5TH). <b>Rising 200D</b> is the share whose
+    trend itself is still climbing — it turns before price breadth at bottoms, and it is the
+    index-level version of the slope axis above. <b>Above 200W</b> is the long-term floor.
+    Below 50 on the heavy line, the majority of the index has lost its trend; a stock's dip
+    reads differently in that tape than in a healthy one.</p>
+    <div class="plotbox">
+      <svg id="bplot" viewBox="0 0 1000 340" role="img"
+           aria-label="Line chart of the share of the universe above its 200-day average, with a rising 200-day trend, and above its 200-week average"></svg>
+    </div>
+    <p class="lede" id="bdiv" style="margin-top:12px"></p>
+  </section>
+
   <section class="sec">
     <div class="sec-head">
       <h2>Ranked detail</h2>
@@ -288,7 +306,7 @@ const COLS=[
  {k:'fwd_250d_median_pct',t:'Fwd 250d %',fmt:v=>v?.toFixed(1),sign:1},
  {k:'med_dollar_vol_musd',t:'$Vol M',  fmt:v=>v?.toFixed(0)},
 ];
-let RAW=[], VIEW=[], sortKey='buy_score', sortAsc=false, P={};
+let RAW=[], VIEW=[], sortKey='buy_score', sortAsc=false, P={}, B=null;
 
 /* Buy score: encodes the ranking method — tier gate first, then payoff,
    rarity, extremity, slope, evidence. Tiers:
@@ -329,13 +347,21 @@ fetch('scan.json?cb='+Date.now())
     if(d.demo) $('banner').innerHTML='<div class="banner"><b>Demo data.</b> '+
       'These are simulated price histories, not a real scan. The nightly screener '+
       'workflow replaces web/bluechip/scan.json with live results.</div>';
+    else{
+      const age=(Date.now()-Date.parse(d.generated_utc||''))/864e5;
+      if(Number.isFinite(age)&&age>7) $('banner').innerHTML='<div class="banner">'+
+        '<b>Stale scan.</b> This data is '+Math.floor(age)+' days old (generated '+
+        String(d.generated_utc).slice(0,10)+'). The nightly scan has not published '+
+        'since then — dislocations shown here are historical, not current.</div>';
+    }
     $('foot').textContent='Scan generated '+(d.generated_utc||'—')+
       ' · '+(P.ma_len||200)+' '+String(P.ma_type||'sma').toUpperCase()+
       ' · '+(P.years||10)+'y history · '+(P.analysed||RAW.length)+' names analysed'+
       ' · not investment advice';
     $('f-rare').value=P.max_pct_below??10;
     $('f-vol').value=Math.min(200,P.min_dollar_vol??5);
-    buildHead(); apply();
+    B=d.breadth||null;
+    buildHead(); apply(); breadth();
   })
   .catch(e=>{
     $('banner').innerHTML='<div class="banner"><b>No scan data.</b> '+
@@ -507,7 +533,84 @@ function readout(){
     cell('Trend intact',clean,'rise')+
     cell('Rolling over',roll,roll?'fall':'')+
     cell('Thin evidence',thin,thin?'caution':'')+
-    cell('Below 200 wk',wk,wk?'caution':'');
+    cell('Below 200 wk',wk,wk?'caution':'')+
+    (B&&B.latest?cell('Index above 200D',B.latest.pct_above_200d.toFixed(0)+'%',
+      B.latest.pct_above_200d>=50?'rise':'fall'):'');
+}
+
+/* ---------------- breadth ---------------- */
+function breadth(){
+  if(!B||!B.dates||!B.dates.length) return;
+  $('breadth-sec').style.display='';
+  const svg=$('bplot'); svg.innerHTML='';
+  const W2=1000,H2=340,PD={l:52,r:118,t:18,b:34};
+  const iw=W2-PD.l-PD.r, ih=H2-PD.t-PD.b;
+  const el=(n,a)=>{const e=document.createElementNS('http://www.w3.org/2000/svg',n);
+    for(const k in a)e.setAttribute(k,a[k]);return e};
+  const N=B.dates.length;
+  const X=i=>PD.l+(i/(N-1))*iw, Y=v=>PD.t+(1-Math.max(0,Math.min(100,v))/100)*ih;
+  const mono="ui-monospace,Menlo,Consolas,monospace",
+        cond="-apple-system,Segoe UI,Roboto,sans-serif";
+
+  // gridlines; 50 is the line that matters
+  [0,25,50,75,100].forEach(p=>{
+    svg.appendChild(el('line',{x1:PD.l,x2:W2-PD.r,y1:Y(p),y2:Y(p),
+      stroke:p===50?'#8b949e':'#21262d','stroke-width':p===50?1.5:1}));
+    const t=el('text',{x:PD.l-10,y:Y(p)+4,'text-anchor':'end',fill:'#6e7681',
+      'font-size':11,'font-family':mono}); t.textContent=p; svg.appendChild(t);
+  });
+  // year ticks
+  let lastYr='';
+  B.dates.forEach((d,i)=>{const y=d.slice(0,4); if(y!==lastYr){lastYr=y;
+    if(i>0){svg.appendChild(el('line',{x1:X(i),x2:X(i),y1:PD.t,y2:H2-PD.b,
+      stroke:'#21262d','stroke-width':1}));}
+    const t=el('text',{x:X(i)+3,y:H2-PD.b+16,'text-anchor':'start',fill:'#6e7681',
+      'font-size':11,'font-family':mono}); t.textContent=y; svg.appendChild(t);}});
+
+  const series=[
+    {k:'pct_above_200w', lab:'ABOVE 200W', col:'#6e7681', w:1.4, dash:'4 3'},
+    {k:'pct_slope_rising',lab:'RISING 200D',col:'#d29922', w:1.6, dash:'none'},
+    {k:'pct_above_200d', lab:'ABOVE 200D', col:'#3fb950', w:2.2, dash:'none'},
+  ];
+  const ends=[];
+  series.forEach(s=>{
+    const v=B[s.k]; if(!v) return;
+    let d='', pen=false, last=null;
+    v.forEach((y,i)=>{ if(y===null||y===undefined){pen=false;return}
+      d+=(pen?'L':'M')+X(i).toFixed(1)+' '+Y(y).toFixed(1)+' '; pen=true; last={i,y}; });
+    if(!d) return;
+    svg.appendChild(el('path',{d,fill:'none',stroke:s.col,'stroke-width':s.w,
+      'stroke-dasharray':s.dash,'stroke-linejoin':'round'}));
+    if(last) ends.push({...s,y:last.y,py:Y(last.y)});
+  });
+  // right-margin labels, nudged apart
+  ends.sort((a,b)=>a.py-b.py);
+  for(let i=1;i<ends.length;i++) if(ends[i].py-ends[i-1].py<15) ends[i].py=ends[i-1].py+15;
+  ends.forEach(e=>{
+    const t=el('text',{x:W2-PD.r+8,y:e.py+4,fill:e.col,'font-size':11,'font-weight':700,
+      'letter-spacing':'.08em','font-family':cond});
+    t.textContent=e.y.toFixed(0)+'%  '+e.lab; svg.appendChild(t);
+  });
+
+  const L=B.latest||{}, D=B.divergence||{};
+  $('bnote').textContent=(L.n_names||'—')+' names · as of '+(L.date||'—');
+  if(D.breadth_off_peak_pts===null||D.breadth_off_peak_pts===undefined){
+    $('bdiv').textContent=''; return;
+  }
+  let msg='';
+  if(D.spx_vs_52w_high_pct!==null&&D.spx_vs_52w_high_pct!==undefined){
+    msg+='SPY is '+(D.spx_vs_52w_high_pct>=0?'+':'')+D.spx_vs_52w_high_pct.toFixed(1)+
+      '% from its 52-week high; ';
+  }
+  msg+='200D breadth is '+D.breadth_off_peak_pts+' pts below its 6-month peak of '+
+    D.breadth_6m_peak+'%. ';
+  msg+=D.flag?
+    '<b style="color:var(--fall)">Divergence: the index is near highs on narrowing '+
+    'participation.</b> Dips in single names are more likely the leading edge of broad '+
+    'weakness than isolated setups.':
+    'No breadth divergence flagged (needs index within 3% of highs and breadth 10+ pts off '+
+    'its peak).';
+  $('bdiv').innerHTML=msg;
 }
 const cell=(k,v,c)=>`<div class="cell"><span class="k">${k}</span>`+
   `<span class="v ${c}">${v}</span></div>`;
