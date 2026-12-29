@@ -42,60 +42,65 @@ import pandas as pd
 # ----------------------------------------------------------------------------
 # Universe (S&P 500, embedded so the script has no runtime scraping dependency)
 # Yahoo-style tickers: BRK.B -> BRK-B. Refresh occasionally; constituents drift.
-# Last refreshed 2026-08-03 from the Wikipedia constituents table.
+# Last refreshed 2026-12-29 from the datasets/s-and-p-500-companies GitHub
+# dataset (itself generated from the Wikipedia constituents table; Wikipedia
+# is unreachable from the sandbox this refresh ran in). 14 added / 14 removed
+# vs the 2026-08-03 list. FDXF, HONA and Q are current members that return no
+# Yahoo data; kept -- failed fetches drop out harmlessly.
 # ----------------------------------------------------------------------------
 SP500 = [
     'A', 'AAPL', 'ABBV', 'ABNB', 'ABT', 'ACGL', 'ACN', 'ADBE', 'ADI', 'ADM',
-    'ADP', 'ADSK', 'AEE', 'AEP', 'AES', 'AFL', 'AIG', 'AIZ', 'AJG', 'AKAM',
-    'ALB', 'ALGN', 'ALL', 'ALLE', 'AMAT', 'AMCR', 'AMD', 'AME', 'AMGN',
-    'AMP', 'AMT', 'AMZN', 'ANET', 'AON', 'AOS', 'APA', 'APD', 'APH', 'APO',
-    'APP', 'APTV', 'ARE', 'ARES', 'ATO', 'AVB', 'AVGO', 'AVY', 'AWK', 'AXON',
-    'AXP', 'AZO', 'BA', 'BAC', 'BALL', 'BAX', 'BBY', 'BDX', 'BEN', 'BF-B',
-    'BG', 'BIIB', 'BKNG', 'BKR', 'BLDR', 'BLK', 'BMY', 'BNY', 'BR', 'BRK-B',
-    'BRO', 'BSX', 'BX', 'BXP', 'C', 'CAH', 'CARR', 'CASY', 'CAT', 'CB',
-    'CBOE', 'CBRE', 'CCI', 'CCL', 'CDNS', 'CDW', 'CEG', 'CF', 'CFG', 'CHD',
-    'CHRW', 'CHTR', 'CI', 'CIEN', 'CINF', 'CL', 'CLX', 'CMCSA', 'CME', 'CMG',
-    'CMI', 'CMS', 'CNC', 'CNP', 'COF', 'COHR', 'COIN', 'COO', 'COP', 'COR',
-    'COST', 'CPAY', 'CPRT', 'CPT', 'CRH', 'CRL', 'CRM', 'CRWD', 'CSCO',
-    'CSGP', 'CSX', 'CTAS', 'CTSH', 'CTVA', 'CVNA', 'CVS', 'CVX', 'D', 'DAL',
-    'DASH', 'DD', 'DDOG', 'DE', 'DECK', 'DELL', 'DG', 'DGX', 'DHI', 'DHR',
-    'DIS', 'DLR', 'DLTR', 'DOC', 'DOV', 'DOW', 'DPZ', 'DRI', 'DTE', 'DUK',
-    'DVA', 'DVN', 'DXCM', 'EA', 'EBAY', 'ECHO', 'ECL', 'ED', 'EFX', 'EG',
-    'EIX', 'EL', 'ELV', 'EME', 'EMR', 'EOG', 'EQIX', 'EQR', 'EQT', 'ERIE',
-    'ES', 'ESS', 'ETN', 'ETR', 'EVRG', 'EW', 'EXC', 'EXE', 'EXPD', 'EXPE',
-    'EXR', 'F', 'FANG', 'FAST', 'FCX', 'FDS', 'FDX', 'FDXF', 'FE', 'FFIV',
-    'FICO', 'FIS', 'FISV', 'FITB', 'FIX', 'FLEX', 'FOX', 'FOXA', 'FRT',
-    'FSLR', 'FTNT', 'FTV', 'GD', 'GDDY', 'GE', 'GEHC', 'GEN', 'GEV', 'GILD',
-    'GIS', 'GL', 'GLW', 'GM', 'GNRC', 'GOOG', 'GOOGL', 'GPC', 'GPN', 'GRMN',
-    'GS', 'GWW', 'HAL', 'HAS', 'HBAN', 'HCA', 'HD', 'HIG', 'HII', 'HLT',
-    'HON', 'HONA', 'HOOD', 'HPE', 'HPQ', 'HRL', 'HSIC', 'HST', 'HSY', 'HUBB',
-    'HUM', 'HWM', 'IBKR', 'IBM', 'ICE', 'IDXX', 'IEX', 'IFF', 'INCY', 'INTC',
-    'INTU', 'INVH', 'IP', 'IQV', 'IR', 'IRM', 'ISRG', 'IT', 'ITW', 'IVZ',
-    'J', 'JBHT', 'JBL', 'JCI', 'JKHY', 'JNJ', 'JPM', 'KDP', 'KEY', 'KEYS',
-    'KHC', 'KIM', 'KKR', 'KLAC', 'KMB', 'KMI', 'KO', 'KR', 'KVUE', 'L',
-    'LDOS', 'LEN', 'LH', 'LHX', 'LII', 'LIN', 'LITE', 'LLY', 'LMT', 'LNT',
-    'LOW', 'LRCX', 'LULU', 'LUV', 'LVS', 'LYB', 'LYV', 'MA', 'MAA', 'MAR',
-    'MAS', 'MCD', 'MCHP', 'MCK', 'MCO', 'MDLZ', 'MDT', 'MET', 'META', 'MGM',
-    'MKC', 'MLM', 'MMM', 'MNST', 'MO', 'MOS', 'MPC', 'MPWR', 'MRK', 'MRNA',
-    'MRSH', 'MRVL', 'MS', 'MSCI', 'MSFT', 'MSI', 'MTB', 'MTD', 'MU', 'NCLH',
-    'NDAQ', 'NDSN', 'NEE', 'NEM', 'NFLX', 'NI', 'NKE', 'NOC', 'NOW', 'NRG',
-    'NSC', 'NTAP', 'NTRS', 'NUE', 'NVDA', 'NVR', 'NWS', 'NWSA', 'NXPI', 'O',
-    'ODFL', 'OKE', 'OMC', 'ON', 'ORCL', 'ORLY', 'OTIS', 'OXY', 'PANW',
-    'PAYX', 'PCAR', 'PCG', 'PEG', 'PEP', 'PFE', 'PFG', 'PG', 'PGR', 'PH',
-    'PHM', 'PKG', 'PLD', 'PLTR', 'PM', 'PNC', 'PNR', 'PNW', 'PODD', 'PPG',
-    'PPL', 'PRU', 'PSA', 'PSKY', 'PSX', 'PTC', 'PWR', 'PYPL', 'Q', 'QCOM',
-    'RCL', 'REG', 'REGN', 'RF', 'RJF', 'RL', 'RMD', 'ROK', 'ROL', 'ROP',
-    'ROST', 'RSG', 'RTX', 'RVTY', 'SBAC', 'SBUX', 'SCHW', 'SHW', 'SJM',
-    'SLB', 'SMCI', 'SNA', 'SNDK', 'SNPS', 'SO', 'SOLV', 'SPG', 'SPGI', 'SRE',
-    'STE', 'STLD', 'STT', 'STX', 'STZ', 'SW', 'SWK', 'SWKS', 'SYF', 'SYK',
-    'SYY', 'T', 'TAP', 'TDG', 'TDY', 'TECH', 'TEL', 'TER', 'TFC', 'TGT',
-    'TJX', 'TKO', 'TMO', 'TMUS', 'TPL', 'TPR', 'TRGP', 'TRMB', 'TROW', 'TRV',
-    'TSCO', 'TSLA', 'TSN', 'TT', 'TTD', 'TTWO', 'TXN', 'TXT', 'TYL', 'UAL',
-    'UBER', 'UDR', 'UHS', 'ULTA', 'UNH', 'UNP', 'UPS', 'URI', 'USB', 'V',
-    'VEEV', 'VICI', 'VLO', 'VLTO', 'VMC', 'VRSK', 'VRSN', 'VRT', 'VRTX',
-    'VST', 'VTR', 'VTRS', 'VZ', 'WAB', 'WAT', 'WBD', 'WDAY', 'WDC', 'WEC',
-    'WELL', 'WFC', 'WM', 'WMB', 'WMT', 'WRB', 'WSM', 'WST', 'WTW', 'WY',
-    'WYNN', 'XEL', 'XOM', 'XYL', 'XYZ', 'YUM', 'ZBH', 'ZBRA', 'ZTS'
+    'ADP', 'ADSK', 'AEE', 'AEP', 'AFL', 'AIG', 'AIZ', 'AJG', 'AKAM', 'ALB',
+    'ALGN', 'ALL', 'ALLE', 'AMAT', 'AMCR', 'AMD', 'AME', 'AMGN', 'AMP',
+    'AMT', 'AMZN', 'ANET', 'AON', 'AOS', 'APA', 'APD', 'APH', 'APO', 'APP',
+    'APTV', 'ARES', 'ATO', 'AVGO', 'AVY', 'AWK', 'AXON', 'AXP', 'AZO', 'BA',
+    'BAC', 'BALL', 'BAX', 'BBY', 'BDX', 'BE', 'BEN', 'BF-B', 'BG', 'BIIB',
+    'BKNG', 'BKR', 'BLK', 'BMY', 'BNY', 'BR', 'BRK-B', 'BRO', 'BSX', 'BX',
+    'BXP', 'C', 'CAH', 'CARR', 'CASY', 'CAT', 'CB', 'CBOE', 'CBRE', 'CCI',
+    'CCL', 'CDNS', 'CDW', 'CEG', 'CF', 'CFG', 'CHD', 'CHRW', 'CHTR', 'CI',
+    'CIEN', 'CINF', 'CL', 'CLX', 'CMCSA', 'CME', 'CMG', 'CMI', 'CMS', 'CNC',
+    'CNP', 'COF', 'COHR', 'COIN', 'COO', 'COP', 'COR', 'COST', 'CPAY',
+    'CPRT', 'CPT', 'CRH', 'CRL', 'CRM', 'CRWD', 'CSCO', 'CSGP', 'CSX',
+    'CTAS', 'CTSH', 'CVNA', 'CVS', 'CVX', 'D', 'DAL', 'DASH', 'DD', 'DDOG',
+    'DE', 'DECK', 'DELL', 'DG', 'DGX', 'DHI', 'DHR', 'DIS', 'DLR', 'DLTR',
+    'DOC', 'DOV', 'DOW', 'DPZ', 'DRI', 'DTE', 'DUK', 'DVA', 'DVN', 'DXCM',
+    'EBAY', 'ECHO', 'ECL', 'ED', 'EFX', 'EG', 'EIX', 'EL', 'ELV', 'EME',
+    'EMR', 'EOG', 'EQIX', 'EQT', 'ERIE', 'ES', 'ESS', 'ETN', 'ETR', 'EVRG',
+    'EW', 'EXC', 'EXE', 'EXPD', 'EXPE', 'EXR', 'F', 'FANG', 'FAST', 'FCX',
+    'FDS', 'FDX', 'FDXF', 'FE', 'FERG', 'FFIV', 'FICO', 'FIS', 'FISV',
+    'FITB', 'FIX', 'FLEX', 'FOX', 'FOXA', 'FRT', 'FSLR', 'FTNT', 'FTV',
+    'GD', 'GDDY', 'GE', 'GEHC', 'GEN', 'GEV', 'GILD', 'GIS', 'GL', 'GLW',
+    'GM', 'GNRC', 'GOOG', 'GOOGL', 'GPC', 'GPN', 'GRMN', 'GS', 'GWW', 'HAL',
+    'HAS', 'HBAN', 'HCA', 'HD', 'HIG', 'HII', 'HLT', 'HON', 'HONA', 'HOOD',
+    'HPE', 'HPQ', 'HRL', 'HSIC', 'HST', 'HSY', 'HUBB', 'HUM', 'HWM', 'IBKR',
+    'IBM', 'ICE', 'IDXX', 'IEX', 'IFF', 'ILMN', 'INCY', 'INTC', 'INTU',
+    'INVH', 'IP', 'IQV', 'IR', 'IRM', 'ISRG', 'IT', 'ITW', 'IVZ', 'J',
+    'JBHT', 'JBL', 'JCI', 'JKHY', 'JNJ', 'JPM', 'KDP', 'KEY', 'KEYS', 'KHC',
+    'KIM', 'KKR', 'KLAC', 'KMB', 'KMI', 'KO', 'KR', 'L', 'LDOS', 'LEN',
+    'LH', 'LHX', 'LII', 'LIN', 'LITE', 'LLY', 'LMT', 'LNG', 'LNT', 'LOW',
+    'LRCX', 'LULU', 'LUV', 'LVS', 'LYB', 'LYV', 'MA', 'MAA', 'MAR', 'MAS',
+    'MCD', 'MCHP', 'MCK', 'MCO', 'MDLZ', 'MDT', 'MET', 'META', 'MGM', 'MKC',
+    'MLM', 'MMM', 'MNST', 'MO', 'MPC', 'MPWR', 'MRK', 'MRNA', 'MRSH',
+    'MRVL', 'MS', 'MSCI', 'MSFT', 'MSI', 'MTB', 'MTD', 'MU', 'NCLH', 'NDAQ',
+    'NDSN', 'NEE', 'NEM', 'NFLX', 'NI', 'NKE', 'NOC', 'NOW', 'NRG', 'NSC',
+    'NTAP', 'NTRS', 'NUE', 'NVDA', 'NVR', 'NWS', 'NWSA', 'NXPI', 'O',
+    'ODFL', 'OKE', 'OKTA', 'OMC', 'ON', 'ORCL', 'ORLY', 'OTIS', 'OXY', 'P',
+    'PANW', 'PAYX', 'PCAR', 'PCG', 'PEG', 'PEP', 'PFE', 'PFG', 'PG', 'PGR',
+    'PH', 'PHM', 'PKG', 'PLD', 'PLTR', 'PM', 'PNC', 'PNR', 'PNW', 'PODD',
+    'PPG', 'PPL', 'PRU', 'PSA', 'PSX', 'PTC', 'PWR', 'PYPL', 'Q', 'QCOM',
+    'RCL', 'RDDT', 'REG', 'REGN', 'RF', 'RJF', 'RKT', 'RL', 'RMD', 'ROIV',
+    'ROK', 'ROL', 'ROP', 'ROST', 'RSG', 'RTX', 'RVTY', 'SBAC', 'SBUX',
+    'SCHW', 'SHW', 'SJM', 'SKYD', 'SLB', 'SMCI', 'SN', 'SNA', 'SNDK',
+    'SNPS', 'SO', 'SOLV', 'SPG', 'SPGI', 'SRE', 'STE', 'STLD', 'STT', 'STX',
+    'STZ', 'SW', 'SWK', 'SWKS', 'SYF', 'SYK', 'SYY', 'T', 'TDG', 'TDY',
+    'TEL', 'TER', 'TFC', 'TGT', 'TJX', 'TKO', 'TMO', 'TMUS', 'TPL', 'TPR',
+    'TRGP', 'TRMB', 'TROW', 'TRV', 'TSCO', 'TSLA', 'TSN', 'TT', 'TTWO',
+    'TWLO', 'TXN', 'TXT', 'TYL', 'UAL', 'UBER', 'UDR', 'UHS', 'ULTA', 'UNH',
+    'UNP', 'UPS', 'URI', 'USB', 'V', 'VEEV', 'VICI', 'VLO', 'VLTO', 'VMC',
+    'VMRK', 'VRSK', 'VRSN', 'VRT', 'VRTX', 'VST', 'VTR', 'VTRS', 'VYLR',
+    'VZ', 'WAB', 'WAT', 'WDAY', 'WDC', 'WEC', 'WELL', 'WFC', 'WM', 'WMB',
+    'WMT', 'WRB', 'WSM', 'WST', 'WTW', 'WY', 'WYNN', 'XEL', 'XOM', 'XYL',
+    'XYZ', 'YUM', 'ZBH', 'ZBRA', 'ZTS'
 ]
 
 
@@ -233,6 +238,120 @@ def analyze_symbol(close: pd.Series, volume: pd.Series, ma_len: int,
 
 
 # ----------------------------------------------------------------------------
+# Breadth -- the universe-level view. Added 2026-08-18.
+#
+# The scan already holds ~10y of daily bars for every name, so the standard
+# "% of S&P 500 above its 200 DMA" breadth series (TradingView INDEX:S5TH) is a
+# by-product we can compute locally and audit, rather than a black-box feed.
+# Three series, not one, because "% above" alone repeats the sorted-table
+# error at index level: a stock below a RISING 200 DMA and one below a FALLING
+# 200 DMA are not the same state.
+#   pct_above_200d    -- S5TH equivalent (comparability with the usual read)
+#   pct_slope_rising  -- % whose 200 DMA slope (60 bars) is positive. Trend
+#                        breadth turns before price breadth at bottoms.
+#   pct_above_200w    -- % above the 200-week MA; no TradingView analog. The
+#                        Aug 2026 scans found ~25% below, all one sector.
+# Plus SPY as an index proxy so the divergence flag (index near highs while
+# breadth is well off its recent peak) can be computed here, not eyeballed.
+# ----------------------------------------------------------------------------
+
+BREADTH_MIN_NAMES = 100          # need this many names with a valid MA on a date
+
+
+def compute_breadth(closes: dict, ma_len: int, ma_type: str,
+                    spx: pd.Series | None = None,
+                    min_names: int = BREADTH_MIN_NAMES) -> dict | None:
+    """
+    closes: {symbol: close Series}. Returns a dict with weekly-sampled series
+    for the frontend, a 'latest' block, and a 'divergence' block. None if too
+    few names.
+    """
+    if len(closes) < min_names:
+        return None
+    px = pd.DataFrame(closes).sort_index()
+    px = px.dropna(how='all')
+    if len(px) < ma_len + 61:
+        return None
+
+    if ma_type == 'ema':
+        ma = px.ewm(span=ma_len, adjust=False).mean()
+        ma.iloc[:ma_len - 1] = np.nan
+    else:
+        ma = px.rolling(ma_len, min_periods=ma_len).mean()
+    slope = ma / ma.shift(60) - 1.0
+    wk = px.rolling(WK200_LEN, min_periods=WK200_LEN).mean()
+
+    def pct(cond: pd.DataFrame, valid: pd.DataFrame) -> pd.Series:
+        n = valid.sum(axis=1)
+        s = (cond & valid).sum(axis=1) / n.replace(0, np.nan) * 100.0
+        s[n < min_names] = np.nan
+        return s
+
+    above_d = pct(px > ma, ma.notna() & px.notna())
+    rising = pct(slope > 0, slope.notna())
+    above_w = pct(px > wk, wk.notna() & px.notna())
+    n_valid = (ma.notna() & px.notna()).sum(axis=1)
+
+    daily = pd.DataFrame({'above_200d': above_d, 'slope_rising': rising,
+                          'above_200w': above_w, 'n': n_valid})
+    daily = daily[daily['above_200d'].notna()]
+    if daily.empty:
+        return None
+
+    if spx is not None:
+        spx = spx.dropna()
+        daily['spx'] = spx.reindex(daily.index).ffill()
+
+    # Divergence: index within 3% of its 52-week high while 200D breadth is
+    # >= 10 points below its own 6-month peak. Newton's tell, computed.
+    last = daily.iloc[-1]
+    peak_6m = float(daily['above_200d'].tail(126).max())
+    off_peak = float(peak_6m - last['above_200d'])
+    spx_vs_hi = np.nan
+    if 'spx' in daily and daily['spx'].notna().any():
+        hi_52 = float(daily['spx'].tail(252).max())
+        spx_vs_hi = (float(last['spx']) / hi_52 - 1.0) * 100.0
+    diverging = bool((not np.isnan(spx_vs_hi)) and spx_vs_hi >= -3.0
+                     and off_peak >= 10.0)
+
+    # Weekly sample for the payload (last obs per week + today), keeps the
+    # JSON small; 'latest' carries the exact current-bar values.
+    wkly = daily.resample('W-FRI').last().dropna(subset=['above_200d'])
+    if wkly.index[-1] != daily.index[-1]:
+        wkly = pd.concat([wkly, daily.iloc[[-1]]])
+
+    def ser(col, nd=1):
+        if col not in wkly:
+            return None
+        return [None if pd.isna(v) else round(float(v), nd) for v in wkly[col]]
+
+    return {
+        'dates': [d.strftime('%Y-%m-%d') for d in wkly.index],
+        'pct_above_200d': ser('above_200d'),
+        'pct_slope_rising': ser('slope_rising'),
+        'pct_above_200w': ser('above_200w'),
+        'spx': ser('spx', 2),
+        'n_names': ser('n', 0),
+        'latest': {
+            'date': daily.index[-1].strftime('%Y-%m-%d'),
+            'pct_above_200d': round(float(last['above_200d']), 1),
+            'pct_slope_rising': (None if pd.isna(last['slope_rising'])
+                                 else round(float(last['slope_rising']), 1)),
+            'pct_above_200w': (None if pd.isna(last['above_200w'])
+                               else round(float(last['above_200w']), 1)),
+            'n_names': int(last['n']),
+        },
+        'divergence': {
+            'flag': diverging,
+            'breadth_6m_peak': round(peak_6m, 1),
+            'breadth_off_peak_pts': round(off_peak, 1),
+            'spx_vs_52w_high_pct': (None if np.isnan(spx_vs_hi)
+                                    else round(spx_vs_hi, 2)),
+        },
+    }
+
+
+# ----------------------------------------------------------------------------
 # Data fetch
 # ----------------------------------------------------------------------------
 
@@ -347,6 +466,33 @@ def selftest() -> int:
     check('200-week overlay None when history too short',
           r4 is not None and r4['below_200w'] is None)
 
+    print('\nBreadth')
+    idx = pd.bdate_range('2016-01-01', periods=n)
+    upI, flatI = up.copy(), flat.copy()
+    upI.index = idx
+    flatI.index = idx
+    # 60 uptrends + 60 flat walks -> ~all uptrends above, ~half of flats above.
+    closes = {}
+    for k in range(60):
+        closes[f'U{k}'] = upI * (1 + 0.001 * k)
+        closes[f'F{k}'] = flatI.shift(k).bfill()   # de-correlate a little
+    b = compute_breadth(closes, 200, 'sma', spx=upI, min_names=100)
+    check('breadth computed', b is not None)
+    if b is not None:
+        L = b['latest']
+        check(f'pct_above_200d in (50,100] ({L["pct_above_200d"]})',
+              50 < L['pct_above_200d'] <= 100)
+        check('slope_rising >= 50 (uptrends all rising)',
+              L['pct_slope_rising'] is not None and L['pct_slope_rising'] >= 50)
+        check('200w breadth present', L['pct_above_200w'] is not None)
+        check('n_names == 120', L['n_names'] == 120)
+        check('series aligned', len(b['dates']) == len(b['pct_above_200d'])
+              == len(b['spx']))
+        check('weekly sampled (< 1/4 of daily)', len(b['dates']) < n / 4)
+        check('divergence block present', 'flag' in b['divergence'])
+    check('breadth None on too few names',
+          compute_breadth({'A': upI, 'B': flatI}, 200, 'sma') is None)
+
     print(f'\n{"ALL PASSED" if not fails else f"{len(fails)} FAILED: {fails}"}')
     return 1 if fails else 0
 
@@ -379,7 +525,9 @@ def main() -> int:
     p.add_argument('--out', default='rare_break_scan.csv')
     p.add_argument('--json-out', default=None,
                    help='also write JSON for the web frontend, '
-                        'e.g. site/data/scan.json (always includes ALL names)')
+                        'e.g. data/scan.json (always includes ALL names)')
+    p.add_argument('--no-breadth', action='store_true',
+                   help='skip the universe breadth series (and the SPY pull)')
     p.add_argument('--selftest', action='store_true')
     a = p.parse_args()
 
@@ -398,6 +546,17 @@ def main() -> int:
 
     data = fetch(tickers, a.years)
     print(f'Got data for {len(data)}', file=sys.stderr)
+
+    # Index proxy for the breadth divergence flag. Optional -- breadth still
+    # computes without it, the flag just reads null.
+    spx = None
+    if not a.no_breadth:
+        try:
+            spy = fetch(['SPY'], a.years)
+            spx = spy['SPY']['Close'] if 'SPY' in spy else None
+        except Exception as e:                       # noqa: BLE001
+            print(f'  SPY fetch failed ({e}); divergence flag disabled',
+                  file=sys.stderr)
 
     rows = []
     for sym, df in data.items():
@@ -437,6 +596,26 @@ def main() -> int:
     out = df if a.include_all else df[df['qualifies']]
     out.to_csv(a.out, index=False)
 
+    breadth = None
+    if not a.no_breadth:
+        try:
+            breadth = compute_breadth({s: d['Close'] for s, d in data.items()},
+                                      a.ma_len, a.ma_type, spx)
+        except Exception as e:                       # noqa: BLE001
+            print(f'  breadth failed ({e}); omitted', file=sys.stderr)
+        if breadth:
+            L, D = breadth['latest'], breadth['divergence']
+            print(f'\nBreadth ({L["n_names"]} names, {L["date"]}): '
+                  f'{L["pct_above_200d"]}% above {a.ma_len}D · '
+                  f'{L["pct_slope_rising"]}% with rising {a.ma_len}D · '
+                  f'{L["pct_above_200w"]}% above 200W'
+                  + (f' · SPY {D["spx_vs_52w_high_pct"]:+.1f}% vs 52w high'
+                     if D['spx_vs_52w_high_pct'] is not None else ''))
+            if D['flag']:
+                print(f'!! BREADTH DIVERGENCE: index near highs, {a.ma_len}D '
+                      f'breadth {D["breadth_off_peak_pts"]} pts off its 6m peak '
+                      f'({D["breadth_6m_peak"]}%)')
+
     if a.json_out:
         import json
         import os
@@ -451,6 +630,7 @@ def main() -> int:
                 'forward_days': fwd,
             },
             'rows': df.replace({np.nan: None}).to_dict(orient='records'),
+            'breadth': breadth,
         }
         os.makedirs(os.path.dirname(a.json_out) or '.', exist_ok=True)
         with open(a.json_out, 'w') as fh:
