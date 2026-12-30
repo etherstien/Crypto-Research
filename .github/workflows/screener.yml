@@ -125,5 +125,21 @@ jobs:
           [ -f crypto-dashboard/btc_history.json ] && git add crypto-dashboard/btc_history.json
           [ -f web/bluechip/scan.json ] && git add web/bluechip/scan.json
           git diff --cached --quiet && echo "No changes" || git commit -m "Nightly screener scan"
-          git pull --rebase origin main
-          git push
+          # Sync with anything that landed on main meanwhile, then push. If a
+          # concurrent run committed the same data files (e.g. the 6-hourly
+          # cycle refresh firing during this long scan), the rebase stops on
+          # a content conflict; resolve_data_conflict.py keeps whichever
+          # side's payload timestamp is newer (so an older scan never
+          # overwrites newer data), resolves snapshot pairs together, and
+          # only ever touches the approved generated data files — anything
+          # else aborts the rebase and fails the step. Push retried in case
+          # another push lands in between.
+          for i in 1 2 3; do
+            if ! git pull --rebase origin main; then
+              python crypto-dashboard/resolve_data_conflict.py || { git rebase --abort; exit 1; }
+              GIT_EDITOR=true git rebase --continue || git rebase --skip
+            fi
+            git push && break
+            [ "$i" = 3 ] && exit 1
+            sleep 10
+          done

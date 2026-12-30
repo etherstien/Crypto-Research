@@ -57,5 +57,17 @@ jobs:
           git config user.email "actions@users.noreply.github.com"
           git add web/stocks.json
           git diff --staged --quiet && echo "No change" || git commit -m "Stock quotes refresh"
-          git pull --rebase origin main
-          git push
+          # Same conflict-tolerant push as cycle.yml / screener.yml: the
+          # nightly scan also commits web/stocks.json, so a concurrent run
+          # can conflict here too. resolve_data_conflict.py keeps the newer
+          # payload by its own timestamp and touches only approved data
+          # files; anything else aborts the rebase and fails the step.
+          for i in 1 2 3; do
+            if ! git pull --rebase origin main; then
+              python crypto-dashboard/resolve_data_conflict.py || { git rebase --abort; exit 1; }
+              GIT_EDITOR=true git rebase --continue || git rebase --skip
+            fi
+            git push && break
+            [ "$i" = 3 ] && exit 1
+            sleep 10
+          done
