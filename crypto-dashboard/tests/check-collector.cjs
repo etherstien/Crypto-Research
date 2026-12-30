@@ -110,5 +110,51 @@ assert.deepEqual(load(sBack).frozen_range, load(sUp).frozen_range,
   'FIRST CLOSE ABOVE did not reset resistance');
 assert.equal(load(sBack).range_history.length, load(sUp).range_history.length);
 
+// ── Spot-flow OBSERVATION (Option A trial): display only, engine untouched ──
+// Synthetic daily klines: quoteVolume k[7], takerBuyQuote k[10].
+const kl = (date, qv, tbq) => [Date.parse(date + 'T00:00:00Z'), '1', '1', '1', '1',
+  '0', 0, String(qv), 0, '0', String(tbq), '0'];
+const spotKl = write('spot.json', [
+  kl('2026-12-14', 4e9, 2.4e9),   // extra day: only the last 5 completed count
+  kl('2026-12-15', 2e9, 1.2e9),   // +400M
+  kl('2026-12-16', 2e9, 0.8e9),   // -400M
+  kl('2026-12-17', 1e9, 0.5e9),   //    0M (balanced day is a valid zero)
+  kl('2026-12-18', 3e9, 1.65e9),  // +300M
+  kl('2026-12-19', 2e9, 1.05e9),  // +100M
+  kl('2026-12-20', 9e9, 9e9),     // forming day: must be excluded
+]);
+function runSpot(name, prevPath, spotPath) {
+  const out = path.join(TMP, name + '.json');
+  const argv = [COLLECTOR, '--bars', bD, '--today', '2026-12-20',
+    '--now', '2026-12-20T07:00:00Z', '--out', out];
+  if (prevPath) argv.push('--prev', prevPath);
+  if (spotPath) argv.push('--spot', spotPath);
+  execFileSync('node', argv, { stdio: 'pipe' });
+  return load(out);
+}
+const noObs = runSpot('s_noobs', sBase, null);
+const obs = runSpot('s_obs', sBase, spotKl);
+const o = obs.spot_flow_observation;
+assert.ok(o && o.mode === 'observation', 'observation recorded');
+assert.deepEqual(o.days.map(d => d.delta_usd_m), [400, -400, 0, 300, 100],
+  'per-day taker delta = 2*takerBuyQuote - quoteVolume, forming day excluded');
+assert.equal(o.total_usd_m, 400);
+assert.match(o.venue, /single venue/);
+assert.equal(o.observe_until,
+  new Date(Date.parse(o.observation_started + 'T00:00:00Z') + 30 * 86400000).toISOString().slice(0, 10),
+  '30-day observation window stamped');
+// Engine isolation: the result (signal, context, brief) must be byte-identical
+// with and without the observation — it can never move the action.
+const core = s => JSON.stringify({ r: s.result, b: s.brief });
+assert.equal(core(obs), core(noObs), 'observation never reaches the engine');
+assert.ok(obs.result.context.missing.includes('spot flow'),
+  'demand input still reads missing - BUY/SELL confirmation stays impossible');
+// Persistence: start date carries across runs; a feed-down run holds values.
+const obs2 = runSpot('s_obs2', write('prev_obs.json', obs), spotKl);
+assert.equal(obs2.spot_flow_observation.observation_started, o.observation_started);
+const held = runSpot('s_obs3', write('prev_obs2.json', obs), null);
+assert.equal(held.spot_flow_observation.total_usd_m, o.total_usd_m, 'held on feed failure');
+assert.equal(held.spot_flow_observation.stale, true);
+
 fs.rmSync(TMP, { recursive: true, force: true });
-console.log('check-collector: all range-persistence cases passed');
+console.log('check-collector: all range-persistence and observation cases passed');

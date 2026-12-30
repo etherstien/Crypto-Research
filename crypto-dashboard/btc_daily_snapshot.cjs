@@ -81,6 +81,47 @@ function toBar(k) {
            open: +k[1], high: +k[2], low: +k[3], close: +k[4] };
 }
 
+// ── Spot-flow OBSERVATION (owner-approved 30-day trial, Option A) ──────────
+// Binance daily klines carry quote volume (k[7]) and taker-buy quote volume
+// (k[10]), so the day's taker net flow in USD is 2*takerBuyQuote - quoteVolume
+// with no trade-level paging. This is a SINGLE-VENUE read (Binance BTCUSDT
+// spot), labelled as such — never "market spot flow" — and in observation
+// mode it is stored and displayed only: it is NOT handed to the engine, so
+// demand stays UNKNOWN and neither a confirmed BUY nor a confirmed SELL can
+// fire from it. Feeding it into context.spotCvd5d requires owner approval
+// and an engine-semantics review after the observation window.
+function spotFlowFromKlines(kl, todayStr) {
+  if (!Array.isArray(kl)) return null;
+  const days = kl
+    .map(k => ({ date: new Date(k[0]).toISOString().slice(0, 10),
+                 delta_usd_m: Math.round((2 * +k[10] - +k[7]) / 1e6 * 10) / 10 }))
+    .filter(d => d.date < todayStr && Number.isFinite(d.delta_usd_m))
+    .slice(-5);
+  if (days.length !== 5) return null;
+  return { days, total_usd_m: Math.round(days.reduce((s, d) => s + d.delta_usd_m, 0) * 10) / 10 };
+}
+
+function buildSpotObservation(flow, expected, prev) {
+  if (!flow) return (prev && prev.spot_flow_observation) ? {
+    ...prev.spot_flow_observation, stale: true,
+    note: 'feed unavailable this run - held values, still NOT used by the signal',
+  } : null;
+  const started = (prev && prev.spot_flow_observation
+    && prev.spot_flow_observation.observation_started) || expected;
+  return {
+    mode: 'observation',
+    venue: 'Binance BTCUSDT spot (single venue, ~1/3 of global spot)',
+    basis: 'taker buy quote volume minus taker sell, daily klines, completed UTC days',
+    window_days: 5,
+    days: flow.days,
+    total_usd_m: flow.total_usd_m,
+    observation_started: started,
+    observe_until: new Date(Date.parse(started + 'T00:00:00Z') + 30 * 86400000)
+      .toISOString().slice(0, 10),
+    note: 'display only - not an engine input; cannot activate BUY or SELL until approved',
+  };
+}
+
 function contiguous(bars) {
   for (let i = 1; i < bars.length; i++) {
     if (Date.parse(bars[i].date) - Date.parse(bars[i - 1].date) !== 86400000) return bars[i].date;
@@ -231,6 +272,11 @@ async function main() {
   } else {
     bars = await updateHistory(todayStr);
   }
+  // Observation-only spot flow: raw klines from --spot in offline runs, else
+  // the last ~8 daily klines from the same mirror. Failure -> held/absent.
+  const spotKl = args.spot ? readJson(args.spot)
+    : (args.bars ? null : await fetchKlines(Date.now() - 8 * 86400000));
+  const spotFlow = spotFlowFromKlines(spotKl, todayStr);
 
   const cycle = args.cycle ? readJson(args.cycle) : readJson(path.join(WEB, 'cycle.json'));
   const prev = args.prev ? readJson(args.prev) : readJson(OUT);
@@ -271,6 +317,8 @@ async function main() {
     input_asof: cctx.input_asof,               // when the cycle-derived inputs were observed
     funding_proxy: cctx.funding_proxy,
     inputs_omitted: cctx.omitted,
+    // Display-only observation; deliberately NOT part of result/context.
+    spot_flow_observation: buildSpotObservation(spotFlow, expected, prev),
   };
   fs.writeFileSync(OUT, JSON.stringify(snapshot));
   console.log(`btc-daily: ${brief.signal} (${result.status}) asOf ${expected}` +

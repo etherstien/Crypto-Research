@@ -80,6 +80,7 @@
       <div class="bnums"><div>Up &gt;5% <b></b></div><div>Within &plusmn;5% <b></b></div><div>Down &gt;5% <b></b></div></div>
       </div><div class="bcap" data-v="caption"></div>
       <div class="bpair"><div><span>New purchases</span><strong data-v="entry"></strong></div><div><span>Long-term trend</span><strong data-v="trend"></strong></div></div>
+      <div class="bcap" data-v="spotobs" hidden style="border-top:1px dashed var(--border); padding-top:.4rem; margin-top:.4rem"></div>
       <details><summary>How the signal works</summary>
         <p data-v="counts"></p>
         <p>We compare the next daily open with the close on day seven. The percentages show historical outcomes. They do not predict exact odds or tell you how much to trade.</p>
@@ -328,6 +329,19 @@ function renderBtcBrief(r, expectedDate) {
     const ok = validSnapshot(s, expected);
     if (ok) lastGood = s;
     renderBtcBrief(ok ? s.result : null, expected);
+    // Spot-flow OBSERVATION row: display only, single venue, 30-day trial —
+    // it is not an engine input and cannot move the action above. Shown only
+    // with a validated snapshot; hidden (never held over) otherwise.
+    const obsEl = document.querySelector('#btc-quick [data-v="spotobs"]');
+    if (obsEl) {
+      const o = ok && s.spot_flow_observation;
+      obsEl.hidden = !o;
+      if (o) obsEl.textContent =
+        `Observation only — not in the signal: Binance spot taker delta ` +
+        `${o.total_usd_m >= 0 ? "+" : ""}${o.total_usd_m}M USD over ${o.window_days} completed days ` +
+        `(single venue${o.stale ? "; feed held from an earlier run" : ""}). ` +
+        `Trial ends ${o.observe_until}; cannot activate BUY or SELL until approved.`;
+    }
     if (!ok) {
       const el = document.querySelector('#btc-quick [data-v="date"]');
       if (el) el.textContent = (lastGood && lastGood.result.asOf
