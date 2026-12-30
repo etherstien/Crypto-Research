@@ -425,6 +425,11 @@ def evaluate_gates(daily, weekly, funding_rates, etf_flows,
     realized price = capitulation regime; lower tranche zones are the map."""
     price = daily[-1]
     closed_w = weekly[:-1]                    # drop the in-progress weekly candle
+    # Binance's last daily kline is the in-progress day. Every gate condition
+    # phrased as "daily closes" must use completed candles only, or a breakout
+    # registers intraday and un-registers by the close (the 6-hourly refresh
+    # makes that visible). Live price stays only in display context.
+    closed_d = daily[:-1] if len(daily) > 1 else daily
     oi = oi or {}
     oi_7d, oi_30d, oi_src = oi.get("chg_7d"), oi.get("chg_30d"), oi.get("source")
 
@@ -447,10 +452,10 @@ def evaluate_gates(daily, weekly, funding_rates, etf_flows,
     # trend still overhead (that confirmation is Gate 3's job).
     range_high = None
     brk = 0
-    if len(daily) > G1_BREAKOUT_LOOKBACK + G1_BREAKOUT_CLOSES:
+    if len(closed_d) > G1_BREAKOUT_LOOKBACK + G1_BREAKOUT_CLOSES:
         lo = -(G1_BREAKOUT_LOOKBACK + G1_BREAKOUT_CLOSES)
-        range_high = max(daily[lo:-G1_BREAKOUT_CLOSES])
-        for c in daily[-G1_BREAKOUT_CLOSES:]:
+        range_high = max(closed_d[lo:-G1_BREAKOUT_CLOSES])
+        for c in closed_d[-G1_BREAKOUT_CLOSES:]:
             if c > range_high:
                 brk += 1
     g1_ok = range_high is not None and brk >= G1_BREAKOUT_CLOSES
@@ -473,7 +478,7 @@ def evaluate_gates(daily, weekly, funding_rates, etf_flows,
 
     # ── Gate 2: demand replaces the squeeze ──
     funding_14d = _funding_ann(funding_rates[-42:]) if funding_rates else None
-    px_14d = (daily[-1] / daily[-15] - 1) * 100 if len(daily) >= 15 else None
+    px_14d = (closed_d[-1] / closed_d[-15] - 1) * 100 if len(closed_d) >= 15 else None
     spot_led = (funding_14d is not None and px_14d is not None
                 and funding_14d < G2_FUNDING_FLAT_MAX and px_14d > -2)
     weeks = _etf_weekly_sums(etf_flows)
@@ -504,7 +509,7 @@ def evaluate_gates(daily, weekly, funding_rates, etf_flows,
     # cohort moves (replaces the frozen $84.5k shelf and FOMC-event gate).
     reclaim = 0
     if sth:
-        for c in daily[-G3_RECLAIM_CLOSES:]:
+        for c in closed_d[-G3_RECLAIM_CLOSES:]:
             if c > sth:
                 reclaim += 1
     g3_ok = bool(sth) and reclaim >= G3_RECLAIM_CLOSES
@@ -522,7 +527,7 @@ def evaluate_gates(daily, weekly, funding_rates, etf_flows,
     # BTC-denominated OI only: USD OI falls with price even when no position
     # closes, so only BTC terms can say leverage actually left. Washout =
     # 30d BTC OI falling, or at worst flat while price rises (spot-led).
-    px_30d = (daily[-1] / daily[-31] - 1) * 100 if len(daily) >= 31 else None
+    px_30d = (closed_d[-1] / closed_d[-31] - 1) * 100 if len(closed_d) >= 31 else None
     if oi_30d is None:
         g4_status, g4_val = "OPEN", "BTC-denominated OI unavailable"
         g4_note = ("Both OI feeds down — the gate stays OPEN until data returns "
@@ -657,7 +662,10 @@ def run_monitor():
     # cited as the bottom after BTC traded through it).
     days_since_top = (datetime.now(timezone.utc).date()
                       - datetime.strptime(CYCLE_TOP_DATE, "%Y-%m-%d").date()).days
-    cycle_low = min(daily[-min(max(days_since_top, 1), len(daily)):])
+    # Completed closes only (the last kline is the forming day); an intraday
+    # trade below the stated low is flagged STALE by the frontend guard.
+    closes_done = daily[:-1] if len(daily) > 1 else daily
+    cycle_low = min(closes_done[-min(max(days_since_top, 1), len(closes_done)):])
 
     oc = fetch_onchain_metrics(price)
     if oc:
