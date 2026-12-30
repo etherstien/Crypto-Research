@@ -814,6 +814,7 @@ def run_monitor():
 
     result = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "rules_version": 2,
         "price": round(price, 0),
         "referee": {
             "reclaim_line": round(sth, 0),
@@ -880,8 +881,8 @@ if __name__ == "__main__":
         sys.exit(1)
     ref = res["referee"]
     print(f"\nBTC ${res['price']:,.0f}  ({ref['drawdown_pct']}% from top; cycle low ${ref['cycle_low']:,.0f})")
-    print(f"Referee lines: reclaim ${ref['reclaim_line']:,.0f} (+{ref['reclaim_distance_pct']}%) | "
-          f"capitulation ${ref['capitulation_line']:,.0f} (-{ref['capitulation_distance_pct']}%) | "
+    print(f"Referee lines: reclaim ${ref['reclaim_line']:,.0f} ({ref['reclaim_distance_pct']:+}%) | "
+          f"capitulation ${ref['capitulation_line']:,.0f} ({ref['capitulation_distance_pct']:+}% cushion) | "
           f"LTH floor ${ref['lth_floor']:,.0f}")
     w = res["window"]
     print(f"Template window: {w['start']} → {w['end']}"

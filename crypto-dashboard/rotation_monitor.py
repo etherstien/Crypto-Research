@@ -313,6 +313,7 @@ def run_monitor():
 
     result = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "rules_version": 2,
         "rows": rows,
         "metrics": metrics,
         "good": good,

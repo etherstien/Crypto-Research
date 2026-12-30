@@ -555,6 +555,7 @@ def run_scan():
 
     result = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "rules_version": 2,
         "scan_seconds": round(time.time() - started, 1),
         "universe": len(markets),
         "passed_filters": len(rows),
