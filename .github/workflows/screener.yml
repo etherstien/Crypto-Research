@@ -71,6 +71,13 @@ jobs:
           python crypto-dashboard/rotation_monitor.py || echo "rotation monitor failed (non-fatal)"
           [ -f crypto-dashboard/rotation_cache.json ] && cp crypto-dashboard/rotation_cache.json web/rotation.json || true
 
+      - name: BTC daily signal snapshot
+        run: |
+          # v1.2 research engine (web/btc-daily.js); reads web/cycle.json for
+          # ETF/OI/funding context, freezes its 20-day range across runs via
+          # the previous web/btc-daily.json. Degrades to UNAVAILABLE, never fails.
+          node crypto-dashboard/btc_daily_snapshot.cjs || echo "btc daily snapshot failed (non-fatal)"
+
       - name: Fetch stock quotes for watchlist
         run: |
           python crypto-dashboard/watchlist_stocks.py || echo "stocks fetch failed (non-fatal)"
@@ -114,6 +121,7 @@ jobs:
           [ -f web/cycle_prev.json ] && git add web/cycle_prev.json
           [ -f web/stocks.json ] && git add web/stocks.json
           [ -f web/rotation.json ] && git add web/rotation.json
+          [ -f web/btc-daily.json ] && git add web/btc-daily.json
           [ -f web/bluechip/scan.json ] && git add web/bluechip/scan.json
           git diff --cached --quiet && echo "No changes" || git commit -m "Nightly screener scan"
           git pull --rebase origin main

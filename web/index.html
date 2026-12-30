@@ -43,6 +43,52 @@
     <a href="/" style="color:#fff; background:#1c2230; border:1px solid var(--border); border-radius:8px; padding:.35rem .8rem; font-size:.82rem; text-decoration:none; font-weight:600">Crypto Dashboard</a>
     <a href="/bluechip/" style="color:var(--muted); border:1px solid transparent; border-radius:8px; padding:.35rem .8rem; font-size:.82rem; text-decoration:none">BlueChip Value</a>
   </nav>
+  <!-- BTC daily signal card (v1.2 research engine, web/btc-daily.js;
+       snapshot written nightly by crypto-dashboard/btc_daily_snapshot.cjs).
+       TEST label stays until the rules have been evaluated forward. -->
+  <style>
+  #btc-quick{--buy:#53e5ac;--hold:#ffcc66;--sell:#ff828b;--muted:#aabbd0;--line:#2a394f;--accent:var(--hold);box-sizing:border-box;background:#101d30;color:#f4f8ff;border:1px solid var(--line);border-radius:18px;padding:clamp(16px,4vw,26px);font:15px/1.42 "Inter",Arial,sans-serif;font-variant-numeric:tabular-nums;container-type:inline-size;margin-bottom:1rem}
+  #btc-quick *{box-sizing:border-box}
+  #btc-quick [hidden]{display:none!important}
+  #btc-quick .brow,#btc-quick .btitle,#btc-quick .bpair{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 12px}
+  #btc-quick .brow{color:var(--muted);font-size:12px}
+  #btc-quick .brow strong{color:#f4f8ff;font-size:13px;letter-spacing:1px}
+  #btc-quick .btitle{margin:13px 0 3px}
+  #btc-quick .btitle b{font-size:clamp(26px,9cqw,38px);line-height:1.2;letter-spacing:-1px;color:var(--accent)}
+  #btc-quick .tag{color:var(--muted);font-size:12px;border:1px solid #41526a;border-radius:20px;padding:4px 10px}
+  #btc-quick .note{margin:6px 0 15px;color:#d4deec;font-size:14px}
+  #btc-quick .bbar{height:10px;display:flex;gap:0;border-radius:6px;overflow:hidden;margin-bottom:9px}
+  #btc-quick .bnums{display:grid;grid-template-columns:repeat(3,1fr);font-weight:600;line-height:1.2}
+  #btc-quick .bnums div{display:flex;align-items:baseline;justify-content:center;gap:6px;font-size:14px}
+  #btc-quick .bnums div+div{border-left:1px solid var(--line)}
+  #btc-quick .bnums b{font-size:clamp(18px,5.6cqw,25px);letter-spacing:-.6px}
+  #btc-quick .bcap{text-align:center;color:var(--muted);font-size:12px;margin:8px 0 14px}
+  #btc-quick .bpair{padding:12px 0;border-block:1px solid var(--line);align-items:flex-start}
+  #btc-quick .bpair div{display:grid;gap:2px;font-size:14px}
+  #btc-quick .bpair span{color:var(--muted);font-size:12px}
+  #btc-quick details{font-size:13px;color:var(--muted)}
+  #btc-quick summary{cursor:pointer;color:#cae2ff;font-weight:600;padding-top:12px;min-height:35px}
+  #btc-quick details p{margin:10px 0 0}
+  @container (max-width:305px){#btc-quick .bnums div{flex-direction:column;align-items:center;gap:2px}}
+  </style>
+  <section id="btc-quick" aria-label="Bitcoin daily signal" aria-live="polite">
+    <div class="brow"><strong>BTC DAILY SIGNAL · TEST</strong><span data-v="date"></span></div>
+    <div class="btitle"><b data-v="action">Loading&hellip;</b><span class="tag" data-v="coverage" hidden></span></div>
+    <p class="note" data-v="reason"></p>
+    <div data-v="body" hidden>
+      <div data-v="bands"><div class="bbar" aria-hidden="true"><i></i><i></i><i></i></div>
+      <div class="bnums"><div>Buy <b></b></div><div>Hold <b></b></div><div>Sell <b></b></div></div>
+      </div><div class="bcap" data-v="caption"></div>
+      <div class="bpair"><div><span>New purchases</span><strong data-v="entry"></strong></div><div><span>Long-term trend</span><strong data-v="trend"></strong></div></div>
+      <details><summary>How the signal works</summary>
+        <p data-v="counts"></p>
+        <p>We compare the next daily open with the close on day seven. The percentages show historical outcomes. They do not predict exact odds or tell you how much to trade.</p>
+        <p>Buy requires two closes above resistance, positive spot and ETF flows and no leverage warning. Sell means review exposure after a close below support with both flows negative. Hold means neither setup is confirmed.</p><p data-v="next"></p>
+        <p data-v="missing"></p>
+      </details>
+    </div>
+  </section>
+
   <h1>Altcoin Cycle Screener</h1>
   <div class="sub" id="meta">Loading&hellip;</div>
 
@@ -220,7 +266,51 @@
 
 </div>
 
+<script src="btc-daily.js"></script>
 <script>
+// Rendering for the BTC daily signal card. btcBrief comes from btc-daily.js
+// (classic script above). The card degrades to UNAVAILABLE when the nightly
+// snapshot is missing or stale — it never shows yesterday's call as current.
+function renderBtcBrief(r, expectedDate) {
+  const card=document.getElementById('btc-quick');
+  const find=k=>card.querySelector('[data-v="'+k+'"]');
+  const write=(k,x)=>{find(k).textContent=x};
+  const x=btcBrief(r,expectedDate);
+  card.style.setProperty('--accent',['BUY','SELL','HOLD'].includes(x.signal)?'var(--'+x.signal.toLowerCase()+')':'var(--muted)');
+  write('date',x.asOf?'Close · '+new Date(x.asOf+'T00:00:00Z').toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric',timeZone:'UTC'}):'');
+  write('action',({BUY:'↗  ',HOLD:'→  ',SELL:'↘  '})[x.signal]?.concat(x.signal)||x.signal);
+  write('reason',x.reason);
+  find('coverage').hidden=find('body').hidden=!x.asOf;
+  if(!x.asOf)return;
+  find('bands').hidden=!x.pct;
+  write('next',x.next);
+  write('coverage',x.partial?'Partial data':'Full data');
+  const bars=card.querySelectorAll('.bbar i'), nums=card.querySelectorAll('.bnums div');
+  (x.pct||[]).forEach((pct,i)=>{
+    const color='var(--'+['buy','hold','sell'][i]+')';
+    bars[i].style.width=pct+'%';bars[i].style.background=color;
+    nums[i].style.color=color; nums[i].querySelector('b').textContent=pct+'%';
+  });
+  write('caption',x.pct?'How similar weeks ended · '+x.n+' cases':'Too few similar weeks · '+x.n+' of 30 minimum');
+  write('entry',x.entry);write('trend',x.trend);
+  find('counts').hidden=!x.pct;
+  const [u,h,d]=x.counts||[0,0,0];
+  write('counts',u+' rose more than 5%, '+h+' finished within ±5% and '+d+' fell more than 5%.');
+  write('missing',x.partial?'Missing inputs — '+x.missing.join(', '):'All context inputs are present.');
+}
+(async () => {
+  let s = null;
+  try { const r = await fetch("btc-daily.json", { cache: "no-store" }); if (r.ok) s = await r.json(); } catch {}
+  renderBtcBrief(s && s.result, s ? s.expectedDate : null);
+  // Recheck freshness when the tab resumes: the snapshot's asOf must still be
+  // yesterday UTC or the card drops to UNAVAILABLE instead of an old call.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible" || !s) return;
+    const expected = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+    if (s.expectedDate !== expected) renderBtcBrief(s.result, expected);
+  });
+})();
+
 function fmtMcap(v) {
   if (v == null) return "—";
   return v >= 1e9 ? "$" + (v / 1e9).toFixed(2) + "B" : "$" + (v / 1e6).toFixed(0) + "M";
