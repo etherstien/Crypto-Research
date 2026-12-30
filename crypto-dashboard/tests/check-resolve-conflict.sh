@@ -8,8 +8,9 @@
 #      overwrite newer production data)
 #   C. conflict on a non-approved file          -> no auto-resolution, step
 #      fails, production left exactly as upstream pushed it
-#   D. unreadable timestamp                     -> documented fallback: this
-#      run's regenerated copy wins
+#   D. timestamp missing/unreadable on either side -> NO auto-resolution
+#      (no regenerate-wins fallback): the step fails, flagging the conflict
+#      for review, and the data already on main is preserved untouched
 # Run from anywhere: bash crypto-dashboard/tests/check-resolve-conflict.sh
 set -euo pipefail
 
@@ -122,17 +123,42 @@ git clone -q origin.git verifyC
 ( cd run && [ ! -d .git/rebase-merge ] && [ ! -d .git/rebase-apply ] ) || { echo "FAIL: C rebase not aborted"; exit 1; }
 echo "PASS C"
 
-echo "=== D: unreadable timestamp -> fallback: this run's copy wins ==="
+echo "=== D: upstream timestamp missing -> step fails, production preserved ==="
 new_fixture caseD
 ( cd up
   payload web/cycle.json "" up generated_at   # upstream payload lost its timestamp
   git add -A && git commit -qm up && git push -q origin main )
+upD_sha=$(git --git-dir=origin.git rev-parse main)
+set +e
 ( cd run
   payload web/cycle.json "2026-01-02T00:00:00+00:00" run generated_at
   commit_step )
+rcD=$?
+set -e
+[ "$rcD" -ne 0 ] || { echo "FAIL: D step should have failed (flag for review)"; exit 1; }
+[ "$(git --git-dir=origin.git rev-parse main)" = "$upD_sha" ] || { echo "FAIL: D pushed anyway"; exit 1; }
 git clone -q origin.git verifyD
-assert_json verifyD/web/cycle.json run
+assert_json verifyD/web/cycle.json up   # production data untouched
+( cd run && [ ! -d .git/rebase-merge ] && [ ! -d .git/rebase-apply ] ) || { echo "FAIL: D rebase not aborted"; exit 1; }
 echo "PASS D"
+
+echo "=== D2: this run's timestamp unreadable -> step fails, production preserved ==="
+new_fixture caseD2
+( cd up
+  payload web/cycle.json "2026-01-03T00:00:00+00:00" up generated_at
+  git add -A && git commit -qm up && git push -q origin main )
+upD2_sha=$(git --git-dir=origin.git rev-parse main)
+set +e
+( cd run
+  printf '{"generated_at": "not a date", "marker": "run"}\n' > web/cycle.json
+  commit_step )
+rcD2=$?
+set -e
+[ "$rcD2" -ne 0 ] || { echo "FAIL: D2 step should have failed (flag for review)"; exit 1; }
+[ "$(git --git-dir=origin.git rev-parse main)" = "$upD2_sha" ] || { echo "FAIL: D2 pushed anyway"; exit 1; }
+git clone -q origin.git verifyD2
+assert_json verifyD2/web/cycle.json up
+echo "PASS D2"
 
 echo "=== E: no race -> normal commit path unchanged; rerun with no change exits 0 ==="
 new_fixture caseE

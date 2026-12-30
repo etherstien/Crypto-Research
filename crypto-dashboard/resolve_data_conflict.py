@@ -7,10 +7,11 @@ files. This decides which side to keep, with three guarantees:
 
 1. An older scan never overwrites newer production data: each payload carries
    its own generation timestamp, and the side with the NEWER timestamp wins.
-   Only if both timestamps parse and upstream is strictly newer does upstream
-   win; otherwise this run's regenerated copy is kept (the documented
-   fallback, matching each run's payload being written moments before the
-   commit step).
+   Both timestamps must be present and readable; if either is missing or
+   unreadable the conflict is NOT auto-resolved — this exits non-zero, the
+   workflow aborts the rebase (production data stays exactly as pushed) and
+   the failed step flags the conflict for human review. There is no
+   regenerate-wins fallback.
 2. Snapshot pairs stay consistent: files written by one run as a unit
    (cycle.json + cycle_prev.json, data.json + data_prev.json) are resolved to
    the same side as a group, decided by the primary file's timestamp, so a
@@ -27,8 +28,8 @@ commit. `git checkout <ref> -- <path>` both resolves the conflict and stages
 the chosen version.
 
 Exit codes: 0 resolved; 2 unapproved path or no conflict to resolve; 3 git
-error. Non-zero means: abort the rebase, fail the step, keep production as it
-is.
+error; 4 timestamp missing or unreadable. Non-zero means: abort the rebase,
+fail the step, keep production as it is.
 """
 
 import json
@@ -99,15 +100,23 @@ def main():
         ts_local = _timestamp(_show(LOCAL_REF, primary), key)
         ts_upstream = _timestamp(_show(UPSTREAM_REF, primary), key)
 
-        if ts_local is not None and ts_upstream is not None:
-            winner = UPSTREAM_REF if ts_upstream > ts_local else LOCAL_REF
-            reason = (f"{primary}[{key}] local={ts_local.isoformat()} "
-                      f"upstream={ts_upstream.isoformat()}")
-        else:
-            winner = LOCAL_REF  # documented fallback: regenerate-wins
-            reason = (f"{primary}[{key}] unreadable on "
-                      f"{'local' if ts_local is None else 'upstream'} side; "
-                      "defaulting to this run's copy")
+        if ts_local is None or ts_upstream is None:
+            side = 'local' if ts_local is None else 'upstream'
+            # ::error:: surfaces in the Actions run summary as the flag for
+            # review; the non-zero exit makes the workflow abort the rebase,
+            # so the data already on main is preserved untouched.
+            print(f"::error title=Data conflict needs review::{primary}[{key}] "
+                  f"is missing or unreadable on the {side} side; refusing to "
+                  "auto-resolve. Production data preserved; review the "
+                  "conflicting commits by hand.")
+            print(f"resolve_data_conflict: FLAGGED FOR REVIEW - {primary}[{key}] "
+                  f"unreadable on {side} side; production data preserved",
+                  file=sys.stderr)
+            return 4
+
+        winner = UPSTREAM_REF if ts_upstream > ts_local else LOCAL_REF
+        reason = (f"{primary}[{key}] local={ts_local.isoformat()} "
+                  f"upstream={ts_upstream.isoformat()}")
 
         print(f"resolve_data_conflict: {' + '.join(files)} -> "
               f"{'upstream' if winner == UPSTREAM_REF else 'this run'} ({reason})")
