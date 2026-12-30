@@ -4,6 +4,11 @@
 const {btcSignal,btcBrief,btcBuckets}=require('../../web/btc-daily.js');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
+const path=require('node:path');
+// The dated reference history (Scrypt BTC/USD pages, 2016-01-01..2026-12-29,
+// sha256 80b2fdbb...). Resolved relative to this file, or pass an explicit
+// path as argv[2]. REQUIRE_REPLAY=1 makes a missing file a test failure.
+const CSV=process.argv[2]||path.join(__dirname,'btc.csv');
 const day=i=>new Date(Date.UTC(2025,0,1+i)).toISOString().slice(0,10);
 const quotes=Array.from({length:240},(_,i)=>({date:day(i),open:100,high:102,low:98,close:100}));
 const D=day(239);
@@ -40,8 +45,8 @@ for(let i=0;i<=35;i++) for(let j=0;j<=35-i;j++) {
  assert.equal(v.pct.reduce((a,b)=>a+b),100);
 }
 console.log('Passed synthetic action, coverage, boundary and rounding tests');
-if(fs.existsSync('btc.csv')){
-const bars=require('fs').readFileSync('btc.csv','utf8').trim().split('\n').slice(1).map(s=>{const [date,o,h,l,c]=s.split(',');return {date,open:+o,high:+h,low:+l,close:+c}});
+if(fs.existsSync(CSV)){
+const bars=fs.readFileSync(CSV,'utf8').trim().split('\n').slice(1).map(s=>{const [date,o,h,l,c]=s.split(',');return {date,open:+o,high:+h,low:+l,close:+c}});
 const date='2026-12-29';
 let r=btcSignal(bars,date,{quote:48709});
 
@@ -85,4 +90,6 @@ assert.deepEqual(btcBuckets([.05,-.05,0].map(ret=>({ret}))).pct,[0,100,0]);
 assert.equal(btcBrief(calc({ceiling:47900,spotCvd5d:1,oiBtc7dChange:-1,fundingHot:false}),date).signal,'BUY');
 assert.equal(btcBrief(calc({floor:48100,spotCvd5d:-1,etfNet5Sessions:-1}),date).signal,'SELL');
 console.log('Reference price replay passed',top.pct);
+} else if(process.env.REQUIRE_REPLAY==='1'){
+console.error('FAIL: dated replay required but '+CSV+' is missing');process.exit(1);
 } else console.log('Reference history skipped. Supply the dated btc.csv to reproduce it.');

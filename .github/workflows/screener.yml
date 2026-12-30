@@ -122,6 +122,7 @@ jobs:
           [ -f web/stocks.json ] && git add web/stocks.json
           [ -f web/rotation.json ] && git add web/rotation.json
           [ -f web/btc-daily.json ] && git add web/btc-daily.json
+          [ -f crypto-dashboard/btc_history.json ] && git add crypto-dashboard/btc_history.json
           [ -f web/bluechip/scan.json ] && git add web/bluechip/scan.json
           git diff --cached --quiet && echo "No changes" || git commit -m "Nightly screener scan"
           git pull --rebase origin main

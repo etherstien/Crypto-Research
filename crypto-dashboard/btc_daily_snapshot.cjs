@@ -8,26 +8,35 @@
   Usage (CI):      node crypto-dashboard/btc_daily_snapshot.cjs
   Offline test:    node btc_daily_snapshot.cjs --bars bars.json \
                      [--cycle cycle.json] [--prev prev-snapshot.json] \
-                     [--today YYYY-MM-DD] --out out.json
+                     [--today YYYY-MM-DD] [--now ISO] --out out.json
 
-  Input contract (see web/btc-daily.js):
-  - Bars: Binance mirror daily BTCUSDT klines, oldest first; the last
-    (forming) candle is dropped. expectedDate is derived from the clock
-    (yesterday UTC), never from the data: if the feed is stale the engine
-    returns DATA HOLD and the card shows UNAVAILABLE rather than an old call.
-  - Range: high/low of 20 completed days frozen 2 days before the signal,
-    kept (frozen) until it breaks or expires at 30 days; retired ranges are
-    archived in the snapshot. The confirmation days are never in the range.
-  - Flows: etfNet5Sessions = sum of the 5 completed US spot-ETF sessions the
-    cycle monitor collected (Farside). spotCvd5d has NO free verified feed in
-    this project, so it is OMITTED (never zero-filled) — the engine reports
-    demand UNKNOWN and a breakout can reach at most INCOMPLETE, by design.
-  - Leverage: oiBtc7dChange = the cycle payload's BTC-terms 7d OI change.
-    fundingHot approximates "funding hot" as 30d annualised funding > 20%
-    (the cycle monitor's own overheated threshold); the trailing-90-day
-    percentile the brief suggests needs funding history we don't store yet.
-  - realizedCap30dChange: no feed wired yet — omitted, so long-term trend
-    can read FALLING TREND / TRANSITION but never claims capital growth.
+  Contracts (see web/btc-daily.js and the Dec-30 follow-up review):
+  - History: one instrument and venue only - BTCUSDT daily on the Binance
+    mirror, UTC day boundary - kept as an incremental validated series in
+    crypto-dashboard/btc_history.json (paginated seed from 2017-08, dedup,
+    contiguity check, forming bar never stored). The research reference
+    btc.csv (BTC/USD composite) is a different series and is never spliced
+    in, so live percentages and the dated replay can legitimately differ.
+  - expectedDate comes from the clock (yesterday UTC), never from the data:
+    a stale feed reads DATA HOLD / UNAVAILABLE, not an old call.
+  - Range: high/low of 20 completed days frozen 2 days before the signal.
+    The frozen range and its archive persist at the snapshot's top level,
+    independent of whether the run produced a valid result; the range
+    rotates at most once per NEW decision date (same-date reruns are
+    idempotent), renews only after a confirmed break (BREAKDOWN or TWO
+    CLOSES ABOVE - a first close above does not reset resistance) or
+    30-day expiry, and each retirement records the reason and date.
+  - Cycle-derived context (ETF sessions, BTC-terms OI, funding) is used
+    only when the cycle payload is rules_version >= 2 and generated within
+    36h; its generated_at is recorded as input_asof and the inputs are
+    otherwise left unknown, never stamped as current.
+  - Funding proxy: ONE documented proxy - metrics.funding_30d_ann_pct > 20
+    (the monitor's overheated threshold, 30-day lookback) - recorded in the
+    snapshot as funding_proxy. The brief's trailing-90-day percentile needs
+    funding history we don't store yet.
+  - spotCvd5d and realizedCap30dChange have no verified feed: omitted,
+    never zero-filled. Demand reads UNKNOWN, a breakout caps at INCOMPLETE,
+    and the long-term label can never claim capital growth.
 */
 'use strict';
 const fs = require('node:fs');
@@ -38,6 +47,13 @@ const args = {};
 for (let i = 2; i < process.argv.length; i += 2) args[process.argv[i].replace(/^--/, '')] = process.argv[i + 1];
 const WEB = path.join(__dirname, '..', 'web');
 const OUT = args.out || path.join(WEB, 'btc-daily.json');
+const HISTORY = args.history || path.join(__dirname, 'btc_history.json');
+const CYCLE_MAX_AGE_H = 36;
+const ETF_MAX_LAG_D = 7;
+
+function readJson(p) {
+  try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; }
+}
 
 async function getJson(url) {
   const r = await fetch(url, { headers: { 'User-Agent': 'dashboard-research/1.0' } });
@@ -45,102 +61,184 @@ async function getJson(url) {
   return r.json();
 }
 
-async function fetchBars() {
-  if (args.bars) return JSON.parse(fs.readFileSync(args.bars, 'utf8'));
+async function fetchKlines(startMs) {
   // Same mirror order as cycle_monitor.py: data-api.binance.vision is not
   // geo-blocked from US CI runners; api.binance.com returns 451 there.
-  let kl = null;
   for (const host of ['https://data-api.binance.vision', 'https://api.binance.com']) {
     try {
-      kl = await getJson(`${host}/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=600`);
-      if (Array.isArray(kl) && kl.length) break;
-    } catch { kl = null; }
+      const kl = await getJson(`${host}/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=1000` +
+        (startMs ? `&startTime=${startMs}` : ''));
+      if (Array.isArray(kl)) return kl;
+    } catch { /* try next host */ }
   }
-  if (!Array.isArray(kl) || !kl.length) return null;
-  return kl.map(k => ({
-    date: new Date(k[0]).toISOString().slice(0, 10),
-    open: +k[1], high: +k[2], low: +k[3], close: +k[4],
-  }));
+  return null;
 }
 
-function readJson(p) {
-  try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; }
+function toBar(k) {
+  return { date: new Date(k[0]).toISOString().slice(0, 10),
+           open: +k[1], high: +k[2], low: +k[3], close: +k[4] };
 }
 
-function buildContext(bars, expectedDate, cycle, prev) {
-  const ctx = { asOf: expectedDate };
+function contiguous(bars) {
+  for (let i = 1; i < bars.length; i++) {
+    if (Date.parse(bars[i].date) - Date.parse(bars[i - 1].date) !== 86400000) return bars[i].date;
+  }
+  return null;
+}
+
+// Incremental validated history: seed with pagination when empty, else fetch
+// from the last stored date; dedup by date, verify contiguity, never store
+// the forming bar. On any validation failure, keep the old series untouched.
+async function updateHistory(todayStr) {
+  let hist = readJson(HISTORY);
+  if (!Array.isArray(hist)) hist = [];
+  let start = hist.length ? Date.parse(hist[hist.length - 1].date) + 86400000
+                          : Date.parse('2017-08-17T00:00:00Z');   // BTCUSDT listing
+  let fetched = 0;
+  for (let page = 0; page < 8; page++) {                           // seed needs ~4
+    if (start >= Date.now()) break;
+    const kl = await fetchKlines(start);
+    if (!Array.isArray(kl) || !kl.length) break;
+    const bars = kl.map(toBar).filter(b => b.date < todayStr &&    // drop forming/today
+      (!hist.length || b.date > hist[hist.length - 1].date));      // dedup
+    if (!bars.length) break;
+    for (const b of bars) {
+      if (![b.open, b.high, b.low, b.close].every(x => Number.isFinite(x) && x > 0)) return hist;
+    }
+    if (hist.length &&
+        Date.parse(bars[0].date) - Date.parse(hist[hist.length - 1].date) !== 86400000) {
+      console.error('history gap at ' + bars[0].date + ' - keeping old series');
+      return hist;
+    }
+    hist = hist.concat(bars);
+    fetched += bars.length;
+    if (kl.length < 1000) break;
+    start = kl[kl.length - 1][0] + 86400000;
+  }
+  const bad = contiguous(hist);
+  if (bad) { console.error('history not contiguous at ' + bad); return readJson(HISTORY) || []; }
+  if (fetched) {
+    try { fs.writeFileSync(HISTORY, JSON.stringify(hist)); } catch {}
+    console.log(`history: +${fetched} bars, total ${hist.length} (${hist[0]?.date}..${hist[hist.length - 1]?.date})`);
+  }
+  return hist;
+}
+
+// Frozen range with idempotent persistence. prevSnap carries frozen_range and
+// range_history at top level, surviving DATA HOLD runs.
+function resolveRange(bars, expectedDate, prevSnap) {
   const end = bars.length - 1;
-
-  // --- frozen 20-day range -------------------------------------------------
-  // Valid window for rangeSetOn per the engine: bars[end-30 .. end-2].
   const validDates = new Set(bars.slice(end - 30, end - 1).map(b => b.date));
-  const prevResult = prev && prev.result;
-  const prevRange = prevResult && prevResult.context && prevResult.context.range;
-  const prevState = prevResult && prevResult.context && prevResult.context.priceState;
-  const rangeBroken = prevState === 'BREAKDOWN' || prevState === 'TWO CLOSES ABOVE';
-  const history = Array.isArray(prev && prev.range_history) ? prev.range_history.slice(-19) : [];
-  let range = null;
-  if (prevRange && validDates.has(prevRange.rangeSetOn) && !rangeBroken) {
-    range = prevRange;                       // keep the frozen range
-  } else {
-    if (prevRange) history.push({ ...prevRange, retired: expectedDate,
-      reason: rangeBroken ? prevState : 'expired' });
-    const win = bars.slice(end - 21, end - 1);   // 20 completed days, ends 2 days back
-    range = {
-      floor: Math.min(...win.map(b => b.low)),
-      ceiling: Math.max(...win.map(b => b.high)),
-      rangeSetOn: win[win.length - 1].date,
-    };
+  const history = Array.isArray(prevSnap && prevSnap.range_history)
+    ? prevSnap.range_history.slice(-19) : [];
+  const prevRange = (prevSnap && prevSnap.frozen_range) ||
+    (prevSnap && prevSnap.result && prevSnap.result.context && prevSnap.result.context.range) || null;
+
+  // Same decision date re-run: reuse everything untouched (idempotence).
+  if (prevSnap && prevSnap.expectedDate === expectedDate && prevRange)
+    return { range: prevRange, history };
+
+  const prevState = prevSnap && prevSnap.result && prevSnap.result.context
+    && prevSnap.result.context.priceState;
+  const broke = prevState === 'BREAKDOWN' || prevState === 'TWO CLOSES ABOVE';
+  if (prevRange && validDates.has(prevRange.rangeSetOn) && !broke)
+    return { range: prevRange, history };                          // keep frozen
+
+  if (prevRange) history.push({ ...prevRange, retired: expectedDate,
+    reason: broke ? prevState : 'expired' });
+  const win = bars.slice(end - 21, end - 1);     // 20 completed days, ends 2 days back
+  return {
+    range: { floor: Math.min(...win.map(b => b.low)),
+             ceiling: Math.max(...win.map(b => b.high)),
+             rangeSetOn: win[win.length - 1].date },
+    history,
+  };
+}
+
+function cycleContext(cycle, nowMs) {
+  // Returns { fields, input_asof, funding_proxy, omitted[] } - inputs are used
+  // only from a current, current-rules payload; otherwise left unknown.
+  const out = { fields: {}, input_asof: null, funding_proxy: null, omitted: [] };
+  if (!cycle) { out.omitted.push('cycle.json unavailable'); return out; }
+  if (!(cycle.rules_version >= 2)) { out.omitted.push('cycle payload from previous rule set'); return out; }
+  const gen = Date.parse(cycle.generated_at || '');
+  if (!Number.isFinite(gen)) { out.omitted.push('cycle payload has no valid timestamp'); return out; }
+  if ((nowMs - gen) / 3600000 > CYCLE_MAX_AGE_H) {
+    out.omitted.push(`cycle payload stale (${Math.round((nowMs - gen) / 3600000)}h)`); return out;
   }
-  Object.assign(ctx, range);
+  out.input_asof = cycle.generated_at;
 
-  // --- flows / leverage from the cycle payload -----------------------------
-  const met = (cycle && cycle.metrics) || {};
-  const etf5 = Array.isArray(met.etf_last5) ? met.etf_last5 : [];
-  if (etf5.length === 5 && etf5.every(f => Number.isFinite(f.net_usd_m)))
-    ctx.etfNet5Sessions = etf5.reduce((s, f) => s + f.net_usd_m, 0) * 1e6;
-  const drv = cycle && cycle.gates && cycle.gates.drivers;
-  if (drv && Number.isFinite(drv.oi_7d)) ctx.oiBtc7dChange = drv.oi_7d;
-  const funding = drv && drv.funding_14d_ann_pct != null ? drv.funding_14d_ann_pct
-    : met.funding_30d_ann_pct;
-  if (Number.isFinite(funding)) ctx.fundingHot = funding > 20;
-  // spotCvd5d, realizedCap30dChange: intentionally omitted (no verified feed).
+  const met = cycle.metrics || {};
+  const etf = Array.isArray(met.etf_last5) ? met.etf_last5 : [];
+  const dts = etf.map(f => f && typeof f.date === 'string' ? Date.parse(f.date) : NaN);
+  const etfOk = etf.length === 5 && dts.every(Number.isFinite) && new Set(dts).size === 5 &&
+    etf.every(f => Number.isFinite(f.net_usd_m)) &&
+    gen - Math.max(...dts) <= ETF_MAX_LAG_D * 86400000;
+  if (etfOk) out.fields.etfNet5Sessions = etf.reduce((s, f) => s + f.net_usd_m, 0) * 1e6;
+  else out.omitted.push('ETF sessions incomplete, duplicated or stale');
 
-  return { ctx, history };
+  const drv = cycle.gates && cycle.gates.drivers;
+  if (drv && Number.isFinite(drv.oi_7d)) out.fields.oiBtc7dChange = drv.oi_7d;
+  else out.omitted.push('BTC-terms 7d OI unavailable');
+
+  const funding = met.funding_30d_ann_pct;                 // the ONE documented proxy
+  if (Number.isFinite(funding)) {
+    out.fields.fundingHot = funding > 20;
+    out.funding_proxy = { source: 'metrics.funding_30d_ann_pct', lookback_days: 30,
+      threshold_ann_pct: 20, value_ann_pct: funding, hot: funding > 20 };
+  } else out.omitted.push('funding (30d annualised) unavailable');
+  return out;
 }
 
 async function main() {
-  const todayStr = args.today || new Date().toISOString().slice(0, 10);
+  const nowMs = args.now ? Date.parse(args.now) : Date.now();
+  const todayStr = args.today || new Date(nowMs).toISOString().slice(0, 10);
   const expected = new Date(Date.parse(todayStr + 'T00:00:00Z') - 86400000)
     .toISOString().slice(0, 10);               // last fully completed UTC day
 
-  let bars = await fetchBars();
-  if (Array.isArray(bars) && bars.length && bars[bars.length - 1].date >= todayStr)
-    bars = bars.slice(0, -1);                  // drop the forming candle
+  let bars;
+  if (args.bars) {
+    bars = readJson(args.bars);                // null on failure -> DATA HOLD below
+    if (Array.isArray(bars) && bars.length && bars[bars.length - 1].date >= todayStr)
+      bars = bars.slice(0, -1);
+  } else {
+    bars = await updateHistory(todayStr);
+  }
 
   const cycle = args.cycle ? readJson(args.cycle) : readJson(path.join(WEB, 'cycle.json'));
   const prev = args.prev ? readJson(args.prev) : readJson(OUT);
 
-  let result, history = [];
+  let result, range = (prev && prev.frozen_range) || null,
+      history = (prev && prev.range_history) || [],
+      cctx = { input_asof: null, funding_proxy: null, omitted: [] };
   if (!Array.isArray(bars) || bars.length < 231) {
+    // Feed failure: the frozen range and archive carry forward untouched.
     result = { status: 'DATA HOLD', reason: 'Price feed unavailable or too short' };
   } else {
-    const built = buildContext(bars, expected, cycle, prev);
-    history = built.history;
-    result = btcSignal(bars, expected, { context: built.ctx });
+    const r = resolveRange(bars, expected, prev);
+    range = r.range; history = r.history;
+    cctx = cycleContext(cycle, nowMs);
+    const ctx = { asOf: expected, ...range, ...cctx.fields };
+    result = btcSignal(bars, expected, { context: ctx });
   }
   const brief = btcBrief(result, expected);
   const snapshot = {
-    generated_at: new Date().toISOString().slice(0, 19) + '+00:00',
+    generated_at: new Date(nowMs).toISOString().slice(0, 19) + '+00:00',
     expectedDate: expected,
     engine_version: '1.2',
+    venue: 'BTCUSDT daily, Binance mirror, UTC close',
     result,
     brief,                                     // server-side render, for diffing/logs
+    frozen_range: range,
     range_history: history,
+    input_asof: cctx.input_asof,               // when the cycle-derived inputs were observed
+    funding_proxy: cctx.funding_proxy,
+    inputs_omitted: cctx.omitted,
   };
   fs.writeFileSync(OUT, JSON.stringify(snapshot));
   console.log(`btc-daily: ${brief.signal} (${result.status}) asOf ${expected}` +
-    (result.context ? ` coverage ${result.context.coverage} missing [${result.context.missing}]` : ''));
+    (result.context ? ` coverage ${result.context.coverage} missing [${result.context.missing}]` : '') +
+    (cctx.omitted.length ? ` omitted: ${cctx.omitted.join('; ')}` : ''));
   // Never fail the workflow: an UNAVAILABLE card is the designed degraded state.
 }
 

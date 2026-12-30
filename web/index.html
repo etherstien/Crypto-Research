@@ -77,7 +77,7 @@
     <p class="note" data-v="reason"></p>
     <div data-v="body" hidden>
       <div data-v="bands"><div class="bbar" aria-hidden="true"><i></i><i></i><i></i></div>
-      <div class="bnums"><div>Buy <b></b></div><div>Hold <b></b></div><div>Sell <b></b></div></div>
+      <div class="bnums"><div>Up &gt;5% <b></b></div><div>Within &plusmn;5% <b></b></div><div>Down &gt;5% <b></b></div></div>
       </div><div class="bcap" data-v="caption"></div>
       <div class="bpair"><div><span>New purchases</span><strong data-v="entry"></strong></div><div><span>Long-term trend</span><strong data-v="trend"></strong></div></div>
       <details><summary>How the signal works</summary>
@@ -280,7 +280,10 @@ function renderBtcBrief(r, expectedDate) {
   card.style.setProperty('--accent',['BUY','SELL','HOLD'].includes(x.signal)?'var(--'+x.signal.toLowerCase()+')':'var(--muted)');
   write('date',x.asOf?'Close · '+new Date(x.asOf+'T00:00:00Z').toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric',timeZone:'UTC'}):'');
   write('action',({BUY:'↗  ',HOLD:'→  ',SELL:'↘  '})[x.signal]?.concat(x.signal)||x.signal);
-  write('reason',x.reason);
+  // v1.2 can confirm neither BUY nor SELL without spot flow — say so, so a
+  // HOLD with missing spot data is not misread as a confirmed hold.
+  write('reason',x.reason+((x.missing||[]).includes('spot flow')&&(x.signal==='HOLD'||x.signal==='INCOMPLETE')
+    ?' Buy and sell confirmation unavailable (spot flow missing).':''));
   find('coverage').hidden=find('body').hidden=!x.asOf;
   if(!x.asOf)return;
   find('bands').hidden=!x.pct;
@@ -292,24 +295,45 @@ function renderBtcBrief(r, expectedDate) {
     bars[i].style.width=pct+'%';bars[i].style.background=color;
     nums[i].style.color=color; nums[i].querySelector('b').textContent=pct+'%';
   });
-  write('caption',x.pct?'How similar weeks ended · '+x.n+' cases':'Too few similar weeks · '+x.n+' of 30 minimum');
-  write('entry',x.entry);write('trend',x.trend);
+  write('caption',x.pct?'How similar weeks ended · '+x.n+' cases since 2018':'Too few similar weeks · '+x.n+' of 30 minimum — percentages hidden');
+  write('entry',x.entry==='Limited history'?'Limited history (needs 30+ cases across 4+ signal years)':x.entry);
+  write('trend',x.trend);
   find('counts').hidden=!x.pct;
   const [u,h,d]=x.counts||[0,0,0];
   write('counts',u+' rose more than 5%, '+h+' finished within ±5% and '+d+' fell more than 5%.');
   write('missing',x.partial?'Missing inputs — '+x.missing.join(', '):'All context inputs are present.');
 }
 (async () => {
-  let s = null;
-  try { const r = await fetch("btc-daily.json", { cache: "no-store" }); if (r.ok) s = await r.json(); } catch {}
-  renderBtcBrief(s && s.result, s ? s.expectedDate : null);
-  // Recheck freshness when the tab resumes: the snapshot's asOf must still be
-  // yesterday UTC or the card drops to UNAVAILABLE instead of an old call.
+  // Freshness comes from an INDEPENDENT clock, never from the snapshot's own
+  // dates: expected = yesterday UTC, compared against BOTH snapshot.expectedDate
+  // and result.asOf. A stale but internally consistent snapshot renders
+  // UNAVAILABLE with the last successful close named, not as a current call.
+  const expectedNow = () => new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  let lastGood = null;
+  async function refreshBtcCard() {
+    let s = null;
+    try { const r = await fetch("btc-daily.json", { cache: "no-store" }); if (r.ok) s = await r.json(); } catch {}
+    const expected = expectedNow();
+    if (s && s.result && s.result.status === "RESEARCH") lastGood = s;
+    renderBtcBrief(s ? s.result : null, expected);
+    const fresh = s && s.expectedDate === expected && s.result && s.result.asOf === expected;
+    if (!fresh) {
+      const el = document.querySelector('#btc-quick [data-v="date"]');
+      if (el) el.textContent = (lastGood && lastGood.result.asOf
+        ? "last successful close · " + lastGood.result.asOf + " · " : "") +
+        "next update ~06:30 UTC";
+    }
+  }
+  await refreshBtcCard();
+  // Refetch (no-store) on tab resume, and re-evaluate just after UTC midnight
+  // so yesterday's call never carries into the new day (the nightly snapshot
+  // itself arrives ~06:30 UTC; the card states that gap).
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible" || !s) return;
-    const expected = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
-    if (s.expectedDate !== expected) renderBtcBrief(s.result, expected);
+    if (document.visibilityState === "visible") refreshBtcCard();
   });
+  const msToRollover = () => Date.parse(new Date(Date.now() + 86400000).toISOString().slice(0, 10) + "T00:01:00Z") - Date.now();
+  const armRollover = () => setTimeout(() => { refreshBtcCard(); armRollover(); }, Math.max(msToRollover(), 60000));
+  armRollover();
 })();
 
 function fmtMcap(v) {
