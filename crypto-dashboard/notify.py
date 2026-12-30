@@ -159,6 +159,32 @@ def main():
                       "Climbed into the top 10 overnight — research-queue candidates.",
                       tags="mag")
 
+    # ── BTC daily card summary (one per nightly scan, every day) ────────
+    # The owner asked for the three band percentages on every data refresh.
+    btc = _load(os.path.join(WEB, "btc-daily.json"))
+    if btc and not btc.get("error"):
+        try:
+            brief = btc.get("brief") or {}
+            bands = ((btc.get("result") or {}).get("weekBands") or {}).get("spaced") or {}
+            pct = bands.get("pct") or []
+            if len(pct) == 3 and bands.get("n"):
+                obs = btc.get("spot_flow_observation") or {}
+                trial = ""
+                if obs.get("required_days"):
+                    state = "complete" if obs.get("trial_complete") else "projected completion"
+                    trial = (f"\nObservation trial: {obs.get('qualifying_days', 0)}/"
+                             f"{obs['required_days']} valid days, {state} {obs.get('observe_until')}.")
+                _push(topic,
+                      f"BTC daily: {brief.get('signal', '?')} - "
+                      f"{pct[0]}% up / {pct[1]}% flat / {pct[2]}% down",
+                      f"How similar weeks ended ({bands['n']} cases): {pct[0]}% rose >5%, "
+                      f"{pct[1]}% finished within +/-5%, {pct[2]}% fell >5%. "
+                      f"Close {brief.get('asOf') or btc.get('expectedDate', '?')}. "
+                      "TEST - research signal, not a trading instruction." + trial,
+                      tags="bar_chart")
+        except Exception as exc:  # never let the summary break the other alerts
+            print(f"btc daily summary skipped: {exc}")
+
     print("notify pass complete")
 
 
