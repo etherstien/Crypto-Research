@@ -136,25 +136,87 @@ const noObs = runSpot('s_noobs', sBase, null);
 const obs = runSpot('s_obs', sBase, spotKl);
 const o = obs.spot_flow_observation;
 assert.ok(o && o.mode === 'observation', 'observation recorded');
-assert.deepEqual(o.days.map(d => d.delta_usd_m), [400, -400, 0, 300, 100],
-  'per-day taker delta = 2*takerBuyQuote - quoteVolume, forming day excluded');
-assert.equal(o.total_usd_m, 400);
+assert.deepEqual(o.days.map(d => d.delta_usdt_m), [400, -400, 0, 300, 100],
+  'per-day taker delta = 2*takerBuyQuote - quoteVolume (USDT), forming day excluded');
+assert.equal(o.total_usdt_m, 400);
 assert.match(o.venue, /single venue/);
+assert.match(o.basis, /USDT/, 'basis names the quote unit');
 assert.equal(o.observe_until,
   new Date(Date.parse(o.observation_started + 'T00:00:00Z') + 30 * 86400000).toISOString().slice(0, 10),
   '30-day observation window stamped');
+assert.equal(o.trial_complete, false);
 // Engine isolation: the result (signal, context, brief) must be byte-identical
 // with and without the observation — it can never move the action.
 const core = s => JSON.stringify({ r: s.result, b: s.brief });
 assert.equal(core(obs), core(noObs), 'observation never reaches the engine');
 assert.ok(obs.result.context.missing.includes('spot flow'),
   'demand input still reads missing - BUY/SELL confirmation stays impossible');
+
+// Five-day validation: the window must be exactly the 5 consecutive completed
+// UTC days ending yesterday — a gap, a duplicated day, an impossible
+// takerBuy > quoteVolume, or a feed that stops early all reject the window
+// (held+stale with a previous observation, absent without one).
+const klDrop = d => JSON.parse(fs.readFileSync(spotKl, 'utf8'))
+  .filter(k => new Date(k[0]).toISOString().slice(0, 10) !== d);
+const gap = runSpot('s_gap', write('prev_gap.json', obs), write('spot_gap.json', klDrop('2026-12-17')));
+assert.equal(gap.spot_flow_observation.stale, true, 'gap day -> held, not mislabelled');
+assert.equal(gap.spot_flow_observation.total_usdt_m, o.total_usdt_m);
+const stale5 = runSpot('s_stale5', null, write('spot_stale.json', klDrop('2026-12-19')));
+assert.equal(stale5.spot_flow_observation, null,
+  'feed ending before yesterday is not presented as the last 5 days');
+const dup = JSON.parse(fs.readFileSync(spotKl, 'utf8'));
+dup.push(dup[2].slice());
+assert.equal(runSpot('s_dup', null, write('spot_dup.json', dup)).spot_flow_observation,
+  null, 'duplicated day rejected');
+const bad = JSON.parse(fs.readFileSync(spotKl, 'utf8'));
+bad[3][10] = String(2e9);                       // takerBuyQuote > quoteVolume
+assert.equal(runSpot('s_bad', null, write('spot_bad.json', bad)).spot_flow_observation,
+  null, 'takerBuy above total volume rejected');
+
+// USDT accuracy: the 5-day total comes from the unrounded USDT deltas and is
+// rounded once — five days of +140k USDT each total 0.7M, not the 0.5M a sum
+// of per-day-rounded (0.1M) values would give.
+const tiny = ['2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18', '2026-12-19']
+  .map(d => kl(d, 2e9, 1e9 + 70000));
+const prec = runSpot('s_prec', null, write('spot_prec.json', tiny)).spot_flow_observation;
+assert.equal(prec.total_usdt_m, 0.7, 'total computed from raw USDT, rounded once');
+assert.deepEqual(prec.days.map(d => d.delta_usdt_m), [0.1, 0.1, 0.1, 0.1, 0.1]);
+
 // Persistence: start date carries across runs; a feed-down run holds values.
 const obs2 = runSpot('s_obs2', write('prev_obs.json', obs), spotKl);
 assert.equal(obs2.spot_flow_observation.observation_started, o.observation_started);
 const held = runSpot('s_obs3', write('prev_obs2.json', obs), null);
-assert.equal(held.spot_flow_observation.total_usd_m, o.total_usd_m, 'held on feed failure');
+assert.equal(held.spot_flow_observation.total_usdt_m, o.total_usdt_m, 'held on feed failure');
 assert.equal(held.spot_flow_observation.stale, true);
+
+// Persistent 30-day log: every observed completed day accumulates, one entry
+// per date, surviving reruns (idempotent), feed-down runs (held) and the next
+// day's run (grows by the new day), so the trial ends with a reviewable record.
+assert.deepEqual(o.log.map(e => e.date),
+  ['2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18', '2026-12-19'],
+  'first run seeds the log with its window');
+assert.equal(o.log_days, 5);
+assert.deepEqual(obs2.spot_flow_observation.log, o.log, 'same-date rerun leaves the log unchanged');
+assert.deepEqual(held.spot_flow_observation.log, o.log, 'feed-down run holds the log');
+const spotKl2 = write('spot2.json', [                       // next day's fetch window
+  kl('2026-12-16', 2e9, 0.8e9),   // -400M
+  kl('2026-12-17', 1e9, 0.5e9),   //    0M
+  kl('2026-12-18', 3e9, 1.65e9),  // +300M
+  kl('2026-12-19', 2e9, 1.05e9),  // +100M
+  kl('2026-12-20', 4e9, 2.1e9),   // +200M (newly completed day)
+  kl('2026-12-21', 9e9, 9e9),     // forming day: excluded
+]);
+const outNext = path.join(TMP, 's_next.json');
+execFileSync('node', [COLLECTOR, '--bars', bD1, '--today', '2026-12-21',
+  '--now', '2026-12-21T07:00:00Z', '--out', outNext,
+  '--prev', write('prev_next.json', obs), '--spot', spotKl2], { stdio: 'pipe' });
+const nextObs = load(outNext).spot_flow_observation;
+assert.deepEqual(nextObs.log.map(e => e.date),
+  ['2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18', '2026-12-19', '2026-12-20'],
+  'next day appends exactly the new completed day');
+assert.equal(nextObs.log_days, 6);
+assert.equal(nextObs.log[5].delta_usdt_m, 200);
+assert.equal(nextObs.observation_started, o.observation_started, 'trial start never moves');
 
 fs.rmSync(TMP, { recursive: true, force: true });
 console.log('check-collector: all range-persistence and observation cases passed');

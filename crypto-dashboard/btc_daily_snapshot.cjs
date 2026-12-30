@@ -82,43 +82,84 @@ function toBar(k) {
 }
 
 // ── Spot-flow OBSERVATION (owner-approved 30-day trial, Option A) ──────────
-// Binance daily klines carry quote volume (k[7]) and taker-buy quote volume
-// (k[10]), so the day's taker net flow in USD is 2*takerBuyQuote - quoteVolume
-// with no trade-level paging. This is a SINGLE-VENUE read (Binance BTCUSDT
-// spot), labelled as such — never "market spot flow" — and in observation
-// mode it is stored and displayed only: it is NOT handed to the engine, so
-// demand stays UNKNOWN and neither a confirmed BUY nor a confirmed SELL can
-// fire from it. Feeding it into context.spotCvd5d requires owner approval
-// and an engine-semantics review after the observation window.
+// Binance daily klines carry USDT quote volume (k[7]) and taker-buy quote
+// volume (k[10]); taker sell = quoteVolume - takerBuyQuote, so the day's
+// taker net flow in USDT is 2*takerBuyQuote - quoteVolume with no trade-level
+// paging. This is a SINGLE-VENUE read (Binance BTCUSDT spot), labelled as
+// such — never "market spot flow" — and in observation mode it is stored and
+// displayed only: it is NOT handed to the engine, so demand stays UNKNOWN and
+// neither a confirmed BUY nor a confirmed SELL can fire from it. Feeding it
+// into context.spotCvd5d requires owner approval and an engine-semantics
+// review after the observation window.
+const OBS_TRIAL_DAYS = 30;
+const OBS_NOTE = 'observation only - not in the signal; spot flow still counts as a '
+  + 'missing input; cannot activate BUY or SELL until approved';
+
+// Validated five-day window: exactly the 5 consecutive completed UTC days
+// ending the day before todayStr, each date seen once in the feed, USDT
+// volumes finite and non-negative, takerBuyQuote never above quoteVolume.
+// Anything else returns null, so the snapshot holds the previous observation
+// flagged stale instead of presenting a wrong or mislabelled window. The
+// total is computed from the unrounded USDT deltas and rounded once.
 function spotFlowFromKlines(kl, todayStr) {
   if (!Array.isArray(kl)) return null;
-  const days = kl
-    .map(k => ({ date: new Date(k[0]).toISOString().slice(0, 10),
-                 delta_usd_m: Math.round((2 * +k[10] - +k[7]) / 1e6 * 10) / 10 }))
-    .filter(d => d.date < todayStr && Number.isFinite(d.delta_usd_m))
-    .slice(-5);
-  if (days.length !== 5) return null;
-  return { days, total_usd_m: Math.round(days.reduce((s, d) => s + d.delta_usd_m, 0) * 10) / 10 };
+  const byDate = new Map();
+  for (const k of kl) {
+    const date = new Date(+k[0]).toISOString().slice(0, 10);
+    if (byDate.has(date)) return null;           // duplicated day: broken feed
+    byDate.set(date, { qv: +k[7], tbq: +k[10] });
+  }
+  const end = Date.parse(todayStr + 'T00:00:00Z') - 86400000;
+  const days = [];
+  let totalUsdt = 0;
+  for (let i = 4; i >= 0; i--) {                 // the 5 days ending yesterday UTC
+    const date = new Date(end - i * 86400000).toISOString().slice(0, 10);
+    const d = byDate.get(date);
+    if (!d || !Number.isFinite(d.qv) || !Number.isFinite(d.tbq)
+        || d.qv < 0 || d.tbq < 0 || d.tbq > d.qv) return null;
+    const deltaUsdt = 2 * d.tbq - d.qv;
+    totalUsdt += deltaUsdt;
+    days.push({ date, delta_usdt_m: Math.round(deltaUsdt / 1e6 * 10) / 10 });
+  }
+  return { days, total_usdt_m: Math.round(totalUsdt / 1e6 * 10) / 10 };
+}
+
+// Persistent trial log: one entry per observed completed day, newest run wins
+// on a date, sorted, capped a little above the trial length. It rides inside
+// spot_flow_observation, so a feed-down run holds it unchanged and a
+// same-date rerun merges to the same bytes (reruns stay idempotent).
+function mergeObservationLog(prevObs, days) {
+  const byDate = new Map();
+  for (const e of (prevObs && prevObs.log) || []) byDate.set(e.date, e.delta_usdt_m);
+  for (const d of days) byDate.set(d.date, d.delta_usdt_m);
+  return [...byDate.keys()].sort()
+    .slice(-(OBS_TRIAL_DAYS + 10))
+    .map(date => ({ date, delta_usdt_m: byDate.get(date) }));
 }
 
 function buildSpotObservation(flow, expected, prev) {
-  if (!flow) return (prev && prev.spot_flow_observation) ? {
-    ...prev.spot_flow_observation, stale: true,
+  const prevObs = prev && prev.spot_flow_observation;
+  if (!flow) return prevObs ? {
+    ...prevObs, stale: true,
     note: 'feed unavailable this run - held values, still NOT used by the signal',
   } : null;
-  const started = (prev && prev.spot_flow_observation
-    && prev.spot_flow_observation.observation_started) || expected;
+  const started = (prevObs && prevObs.observation_started) || expected;
+  const observeUntil = new Date(Date.parse(started + 'T00:00:00Z')
+    + OBS_TRIAL_DAYS * 86400000).toISOString().slice(0, 10);
+  const log = mergeObservationLog(prevObs, flow.days);
   return {
     mode: 'observation',
     venue: 'Binance BTCUSDT spot (single venue, ~1/3 of global spot)',
-    basis: 'taker buy quote volume minus taker sell, daily klines, completed UTC days',
+    basis: 'taker buy minus taker sell, USDT quote volume, daily klines, completed UTC days',
     window_days: 5,
     days: flow.days,
-    total_usd_m: flow.total_usd_m,
+    total_usdt_m: flow.total_usdt_m,
+    log,
+    log_days: log.length,
     observation_started: started,
-    observe_until: new Date(Date.parse(started + 'T00:00:00Z') + 30 * 86400000)
-      .toISOString().slice(0, 10),
-    note: 'display only - not an engine input; cannot activate BUY or SELL until approved',
+    observe_until: observeUntil,
+    trial_complete: expected >= observeUntil,
+    note: OBS_NOTE,
   };
 }
 
