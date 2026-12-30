@@ -127,11 +127,12 @@
       <div class="mut" style="margin-top:.4rem; font-size:.8rem">
         Section 2 of 2 &mdash; the <em>upside</em> watch. The checklist above only fires if price goes
         lower; in a V-recovery it waits forever. These four gates are the other half: proof that
-        spot demand has replaced short-covering as the market's source of momentum. All four close
-        &rarr; flip: the low is in, deploy at market, re-anchor the ladder off the new range and let
-        the unfilled zones go. Kill switches: weekly close &lt; $72k, or funding spiking with price
-        flat. Turn-side reads that aren't scored gates (spot ETF daily flows) appear below the gates
-        as supporting rows. Recomputed every 6 hours (00/06/12/18 UTC) with live distances in every note.
+        spot demand has replaced short-covering as the market's source of momentum. All four closing
+        is the flip condition &mdash; the verdict line below states what the current data supports; this
+        introduction issues no instruction. <span id="gates-kill-line">Kill switch: described in the
+        verdict when the current rule set's inputs are valid.</span> Turn-side reads that aren't scored
+        gates (spot ETF daily flows) appear below the gates as supporting rows. Recomputed every
+        6 hours (00/06/12/18 UTC) with live distances in every note.
       </div>
       <div id="gates-driver" style="margin-top:.4rem; font-size:.84rem"></div>
       <div id="gates-verdict" style="margin-top:.4rem; font-size:.82rem"></div>
@@ -201,7 +202,8 @@
       positive 14d RS vs BTC) + <em>market demand evidence</em> (the rolling range-breakout gate closed with
       positive 5-session ETF flows, or all four gates closed);
       <span style="color:var(--amber)">&#9684; LADDER ONLY</span> = deep + stabilized but no market demand
-      evidence yet — first tranche at ladder zones only (the ladder stays a planning aid);
+      evidence yet — not upgraded to BUY; the ladder stays a planning aid, and nothing on this page
+      activates a tranche;
       <span style="color:var(--amber)">&#9660; FALLING</span> = deep discount, still being sold — hover for
       which stabilization conditions failed; a new low resets the clock;
       <span style="color:var(--amber)">KNIFE</span> = falling hard (30d &lt; &minus;30% or 7d &lt; &minus;12%) — wait for it to stop;
@@ -346,6 +348,15 @@ async function loadJson(path) {
   catch { return null; }
 }
 
+// Is this payload only usable as HISTORY? True for previous-rules data AND for
+// expired current-rules data (older than the eligibility window): directive
+// text from either must read as description, never as a live instruction.
+function histOnly(p) {
+  if (!p || !(p.rules_version >= 2)) return true;
+  const gen = Date.parse(p.generated_at || "");
+  return !Number.isFinite(gen) || (Date.now() - gen) / 3600000 > 36;
+}
+
 async function renderCycle() {
   const c = await loadJson("cycle.json");
   if (!c || c.error || !(c.signals || []).length) return;
@@ -372,8 +383,8 @@ async function renderCycle() {
     (w.in_window ? '<span class="neg">[IN WINDOW NOW]</span>'
      : w.days_to_end < 0 ? `<span style="color:var(--amber)">[CLOSED ${-w.days_to_end} day${w.days_to_end === -1 ? "" : "s"} ago — archived; current readings say nothing about what fired inside it]</span>`
      : `<span class="mut">(opens in ${w.days_to_start} days)</span>`);
-  document.getElementById("cycle-verdict").textContent = (c.rules_version >= 2 ? "" :
-    "[previous rule set — historical description, not a current instruction] ") + (c.verdict || "");
+  document.getElementById("cycle-verdict").textContent = (histOnly(c) ?
+    "[previous rule set or expired data — historical description, not a current instruction] " : "") + (c.verdict || "");
   const chip = s => s === "FIRED" ? '<span class="pos">&#9679; FIRED</span>'
     : s === "CLOSE" ? '<span style="color:var(--amber)">&#9679; CLOSE</span>'
     : s === "NA" ? '<span class="mut">&#9675; n/a</span>'
@@ -391,9 +402,25 @@ async function renderCycle() {
     const gv = document.getElementById("gates-verdict");
     // A verdict from a previous-rules payload is historical description, not a
     // current instruction — prefix it so stale directives can't read as live.
-    gv.textContent = (c.rules_version >= 2 ? "" :
-      "[previous rule set — historical description, not a current instruction] ") + (g.verdict || "");
+    gv.textContent = (histOnly(c) ?
+      "[previous rule set or expired data — historical description, not a current instruction] " : "") + (g.verdict || "");
     gv.className = g.all_closed ? "pos" : (g.killed ? "neg" : "mut");
+    // The explainer's kill line shows the ACTUAL live threshold only when the
+    // current rule set's inputs are valid; legacy/invalid data gets a neutral
+    // status instead of a remembered level.
+    const killEl = document.getElementById("gates-kill-line");
+    if (killEl) {
+      const rp = c.metrics && c.metrics.realized_price;
+      if (histOnly(c))
+        killEl.textContent = "Kill threshold: unavailable (previous rule set or expired data) — " +
+          "no live level is shown for historical data.";
+      else if (g.kill_evaluated === true && Number.isFinite(rp))
+        killEl.textContent = `Kill switch (rolling, recomputed each run): a completed weekly ` +
+          `close below live realized price — currently $${Number(rp).toLocaleString()}.`;
+      else
+        killEl.textContent = "Kill switch: not evaluated this run (missing or fallback input) — " +
+          "upgrade states are withheld.";
+    }
     const gchip = s => s === "CLOSED" ? '<span class="pos" style="font-weight:600">&#9679; CLOSED</span>'
       : s === "KILLED" ? '<span class="neg" style="font-weight:600">&#9679; KILLED</span>'
       : s === "PENDING" ? '<span class="mut">&#9675; pending</span>'
@@ -517,7 +544,7 @@ async function renderWatchlist() {
       (cyc ? ` Context: ${cycFired}/${cycScored} bottom signals, ${gatesClosed}/4 gates.` : "");
   const tierChip = (t, fails) =>
     t === "BUY" ? `<span class="pos" style="font-weight:600" title="${mktTip}">&#9679; BUY</span>`
-    : t === "LADDER" ? `<span style="color:var(--amber); font-weight:600" title="Deep discount and stabilized — but no market-level demand evidence, so first tranche at Pine ladder zones only. ${mktTip}">&#9684; LADDER ONLY</span>`
+    : t === "LADDER" ? `<span style="color:var(--amber); font-weight:600" title="Deep discount and stabilized — but no market-level demand evidence, so NOT upgraded to BUY. The ladder stays a planning aid; nothing here activates a tranche. ${mktTip}">&#9684; LADDER ONLY</span>`
     : t === "FALLING" ? `<span style="color:var(--amber)" title="Deep discount but NOT stabilized — still being sold. Failed: ${(fails || []).join("; ")}. A new low resets the clock.">&#9660; FALLING</span>`
     : t === "KNIFE" ? '<span style="color:var(--amber); font-weight:600">&#9679; KNIFE</span>'
     : t === "EXTENDED" ? '<span style="color:#a371f7">&#9675; EXTENDED</span>'
@@ -673,8 +700,8 @@ renderWatchlist();
     (reg.pct_positive_30d != null ? ` · ${reg.pct_positive_30d}% positive in USD` : "") +
     (reg.median_30d_pct != null ? ` (median ${reg.median_30d_pct >= 0 ? "+" : ""}${reg.median_30d_pct}%)` : "") +
     ` · Fear & Greed ${fg.value ?? "—"} (${fg.label ?? "—"}) · BTC 30d ${reg.btc_30d_pct ?? "—"}%`;
-  document.getElementById("regime-note").textContent = (data.rules_version >= 2 ? "" :
-    "[previous rule set — historical description, not a current instruction] ") + (reg.note || "");
+  document.getElementById("regime-note").textContent = (histOnly(data) ?
+    "[previous rule set or expired data — historical description, not a current instruction] " : "") + (reg.note || "");
 
   const when = data.generated_at ? new Date(data.generated_at).toUTCString() : "—";
   document.getElementById("meta").innerHTML =
