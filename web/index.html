@@ -307,34 +307,49 @@ function renderBtcBrief(r, expectedDate) {
 }
 (async () => {
   // Freshness comes from an INDEPENDENT clock, never from the snapshot's own
-  // dates: expected = yesterday UTC, compared against BOTH snapshot.expectedDate
-  // and result.asOf. A stale but internally consistent snapshot renders
-  // UNAVAILABLE with the last successful close named, not as a current call.
+  // dates, and is established BEFORE anything renders: expected = yesterday
+  // UTC, compared against BOTH snapshot.expectedDate and result.asOf. A
+  // snapshot that fails any check — status, engine version, either date —
+  // hands null to the renderer (UNAVAILABLE, no action, no bands) and never
+  // becomes lastGood; a current result.asOf cannot ride in on a stale
+  // snapshot.expectedDate or vice versa.
   const expectedNow = () => new Date(Date.now() - 86400000).toISOString().slice(0, 10);
-  let lastGood = null;
+  const RETRY_MS = (typeof window !== "undefined" && window.__btcRetryMs) || 30 * 60000;
+  let lastGood = null, retryTimer = null, retriesLeft = 0;
+  function validSnapshot(s, expected) {
+    return !!(s && s.engine_version === "1.2" && s.result
+      && s.result.status === "RESEARCH"
+      && s.expectedDate === expected && s.result.asOf === expected);
+  }
   async function refreshBtcCard() {
     let s = null;
     try { const r = await fetch("btc-daily.json", { cache: "no-store" }); if (r.ok) s = await r.json(); } catch {}
     const expected = expectedNow();
-    if (s && s.result && s.result.status === "RESEARCH") lastGood = s;
-    renderBtcBrief(s ? s.result : null, expected);
-    const fresh = s && s.expectedDate === expected && s.result && s.result.asOf === expected;
-    if (!fresh) {
+    const ok = validSnapshot(s, expected);
+    if (ok) lastGood = s;
+    renderBtcBrief(ok ? s.result : null, expected);
+    if (!ok) {
       const el = document.querySelector('#btc-quick [data-v="date"]');
       if (el) el.textContent = (lastGood && lastGood.result.asOf
         ? "last successful close · " + lastGood.result.asOf + " · " : "") +
         "next update ~06:30 UTC";
-    }
+      // Bounded retries so an open foreground tab recovers when the nightly
+      // snapshot lands (~06:30 UTC), without polling forever on a dead feed.
+      if (retriesLeft > 0 && !retryTimer)
+        retryTimer = setTimeout(() => { retryTimer = null; retriesLeft--; refreshBtcCard(); }, RETRY_MS);
+    } else if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    return ok;
   }
+  retriesLeft = 16;                       // first load: covers midnight -> publish
   await refreshBtcCard();
   // Refetch (no-store) on tab resume, and re-evaluate just after UTC midnight
-  // so yesterday's call never carries into the new day (the nightly snapshot
-  // itself arrives ~06:30 UTC; the card states that gap).
+  // so yesterday's call never carries into the new day.
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") refreshBtcCard();
+    if (document.visibilityState === "visible") { retriesLeft = Math.max(retriesLeft, 16); refreshBtcCard(); }
   });
   const msToRollover = () => Date.parse(new Date(Date.now() + 86400000).toISOString().slice(0, 10) + "T00:01:00Z") - Date.now();
-  const armRollover = () => setTimeout(() => { refreshBtcCard(); armRollover(); }, Math.max(msToRollover(), 60000));
+  const armRollover = () => setTimeout(() => { retriesLeft = 16; refreshBtcCard(); armRollover(); },
+    Math.max(msToRollover(), 60000));
   armRollover();
 })();
 

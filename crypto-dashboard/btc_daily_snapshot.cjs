@@ -42,6 +42,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { btcSignal, btcBrief } = require(path.join(__dirname, '..', 'web', 'btc-daily.js'));
+const { eligParseSessionDate, eligIsSession, eligNextSession } =
+  require(path.join(__dirname, '..', 'web', 'eligibility.js'));
 
 const args = {};
 for (let i = 2; i < process.argv.length; i += 2) args[process.argv[i].replace(/^--/, '')] = process.argv[i + 1];
@@ -124,8 +126,27 @@ async function updateHistory(todayStr) {
   return hist;
 }
 
+// The last SUCCESSFULLY processed decision date and the break state it ended
+// in, read with legacy-snapshot fallbacks. A failed attempt's expectedDate
+// never marks a day as processed: DATA HOLD snapshots carry these two fields
+// forward unchanged, so the retirement a break earned survives an outage.
+function decisionState(prevSnap) {
+  if (!prevSnap) return { date: null, break_: null };
+  if (typeof prevSnap.last_decision_date === 'string')
+    return { date: prevSnap.last_decision_date, break_: prevSnap.pending_break || null };
+  // pre-persistence snapshot: trust its expectedDate only if the run succeeded
+  const ok = prevSnap.result && prevSnap.result.status === 'RESEARCH';
+  const st = ok && prevSnap.result.context && prevSnap.result.context.priceState;
+  return { date: ok ? prevSnap.expectedDate : null,
+           break_: (st === 'BREAKDOWN' || st === 'TWO CLOSES ABOVE') ? st : null };
+}
+
 // Frozen range with idempotent persistence. prevSnap carries frozen_range and
-// range_history at top level, surviving DATA HOLD runs.
+// range_history at top level, surviving DATA HOLD runs. Range transitions are
+// resolved only on a run with validated candles (the caller guarantees bars),
+// keyed on the last successful decision date — reruns of an already-processed
+// date reuse everything, and the rotation a confirmed break earns happens on
+// the FIRST SUCCESSFUL run of a later date, outage or not.
 function resolveRange(bars, expectedDate, prevSnap) {
   const end = bars.length - 1;
   const validDates = new Set(bars.slice(end - 30, end - 1).map(b => b.date));
@@ -133,19 +154,18 @@ function resolveRange(bars, expectedDate, prevSnap) {
     ? prevSnap.range_history.slice(-19) : [];
   const prevRange = (prevSnap && prevSnap.frozen_range) ||
     (prevSnap && prevSnap.result && prevSnap.result.context && prevSnap.result.context.range) || null;
+  const prev = decisionState(prevSnap);
 
-  // Same decision date re-run: reuse everything untouched (idempotence).
-  if (prevSnap && prevSnap.expectedDate === expectedDate && prevRange)
+  // This decision date was already successfully processed: idempotent reuse.
+  if (prev.date === expectedDate && prevRange)
     return { range: prevRange, history };
 
-  const prevState = prevSnap && prevSnap.result && prevSnap.result.context
-    && prevSnap.result.context.priceState;
-  const broke = prevState === 'BREAKDOWN' || prevState === 'TWO CLOSES ABOVE';
+  const broke = prev.break_ === 'BREAKDOWN' || prev.break_ === 'TWO CLOSES ABOVE';
   if (prevRange && validDates.has(prevRange.rangeSetOn) && !broke)
     return { range: prevRange, history };                          // keep frozen
 
   if (prevRange) history.push({ ...prevRange, retired: expectedDate,
-    reason: broke ? prevState : 'expired' });
+    reason: broke ? prev.break_ : 'expired' });
   const win = bars.slice(end - 21, end - 1);     // 20 completed days, ends 2 days back
   return {
     range: { floor: Math.min(...win.map(b => b.low)),
@@ -169,13 +189,20 @@ function cycleContext(cycle, nowMs) {
   out.input_asof = cycle.generated_at;
 
   const met = cycle.metrics || {};
+  // Same session-calendar validation as web/eligibility.js (shared helpers):
+  // five actual, consecutive, published US trading sessions — plus the
+  // producer's own window verdict. Anything else is unknown, never zero.
   const etf = Array.isArray(met.etf_last5) ? met.etf_last5 : [];
-  const dts = etf.map(f => f && typeof f.date === 'string' ? Date.parse(f.date) : NaN);
-  const etfOk = etf.length === 5 && dts.every(Number.isFinite) && new Set(dts).size === 5 &&
-    etf.every(f => Number.isFinite(f.net_usd_m)) &&
-    gen - Math.max(...dts) <= ETF_MAX_LAG_D * 86400000;
+  const dts = etf.map(f => f && eligParseSessionDate(f.date));
+  let etfOk = etf.length === 5 && dts.every(Number.isFinite)
+    && dts.every(d => eligIsSession(d) === true)
+    && etf.every(f => Number.isFinite(f.net_usd_m))
+    && met.etf_window && met.etf_window.status === 'ok'
+    && dts[4] <= gen && gen - dts[4] <= ETF_MAX_LAG_D * 86400000;
+  for (let i = 1; etfOk && i < 5; i++)
+    if (eligNextSession(dts[i - 1]) !== dts[i]) etfOk = false;
   if (etfOk) out.fields.etfNet5Sessions = etf.reduce((s, f) => s + f.net_usd_m, 0) * 1e6;
-  else out.omitted.push('ETF sessions incomplete, duplicated or stale');
+  else out.omitted.push('ETF sessions not a validated published-session window');
 
   const drv = cycle.gates && cycle.gates.drivers;
   if (drv && Number.isFinite(drv.oi_7d)) out.fields.oiBtc7dChange = drv.oi_7d;
@@ -212,7 +239,8 @@ async function main() {
       history = (prev && prev.range_history) || [],
       cctx = { input_asof: null, funding_proxy: null, omitted: [] };
   if (!Array.isArray(bars) || bars.length < 231) {
-    // Feed failure: the frozen range and archive carry forward untouched.
+    // Feed failure: the frozen range, archive and decision state carry
+    // forward untouched — this attempt's expectedDate marks nothing processed.
     result = { status: 'DATA HOLD', reason: 'Price feed unavailable or too short' };
   } else {
     const r = resolveRange(bars, expected, prev);
@@ -222,6 +250,11 @@ async function main() {
     result = btcSignal(bars, expected, { context: ctx });
   }
   const brief = btcBrief(result, expected);
+  // Decision state persists independently of this run's outcome: only a
+  // successful (RESEARCH) run advances it or records a new break state.
+  const carried = decisionState(prev);
+  const succeeded = result.status === 'RESEARCH';
+  const st = succeeded && result.context && result.context.priceState;
   const snapshot = {
     generated_at: new Date(nowMs).toISOString().slice(0, 19) + '+00:00',
     expectedDate: expected,
@@ -231,6 +264,10 @@ async function main() {
     brief,                                     // server-side render, for diffing/logs
     frozen_range: range,
     range_history: history,
+    last_decision_date: succeeded ? expected : carried.date,
+    pending_break: succeeded
+      ? ((st === 'BREAKDOWN' || st === 'TWO CLOSES ABOVE') ? st : null)
+      : carried.break_,
     input_asof: cctx.input_asof,               // when the cycle-derived inputs were observed
     funding_proxy: cctx.funding_proxy,
     inputs_omitted: cctx.omitted,
