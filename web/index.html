@@ -346,8 +346,11 @@ function renderBtcBrief(r, expectedDate) {
         `${o.window_days} completed days (single venue` +
         `${o.stale ? "; feed held from an earlier run" : ""}). ` +
         `Spot flow still counts as a missing input above. ` +
-        `30-day trial: ${o.log_days || 0} day${o.log_days === 1 ? "" : "s"} logged, ` +
-        `${o.trial_complete ? "ended" : "ends"} ${o.observe_until}; ` +
+        `Trial: ${o.qualifying_days || 0} of ${o.required_days || 30} valid observation ` +
+        `days since ${o.observation_started}` +
+        `${o.trial_complete
+          ? `; complete as of ${o.observe_until} — awaiting owner decision`
+          : `; projected completion ${o.observe_until} (extends if days are missed)`}; ` +
         `cannot activate BUY or SELL until approved.`;
     }
     if (!ok) {

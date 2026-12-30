@@ -95,19 +95,30 @@ const OBS_TRIAL_DAYS = 30;
 const OBS_NOTE = 'observation only - not in the signal; spot flow still counts as a '
   + 'missing input; cannot activate BUY or SELL until approved';
 
+// Strict volume parse: null, blank, non-numeric or negative values are
+// rejected as MISSING before any numeric conversion — JavaScript's +null and
+// +'' coerce to 0, and missing data must never become a zero flow.
+function parseVol(v) {
+  const n = typeof v === 'number' ? v
+    : (typeof v === 'string' && v.trim() !== '') ? Number(v) : NaN;
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
 // Validated five-day window: exactly the 5 consecutive completed UTC days
-// ending the day before todayStr, each date seen once in the feed, USDT
-// volumes finite and non-negative, takerBuyQuote never above quoteVolume.
+// ending the day before todayStr, each date seen once in the feed, volumes
+// strictly parsed (parseVol), quoteVolume positive (a zero-volume BTCUSDT day
+// is encoded-missing, not data) and takerBuyQuote never above quoteVolume.
 // Anything else returns null, so the snapshot holds the previous observation
-// flagged stale instead of presenting a wrong or mislabelled window. The
-// total is computed from the unrounded USDT deltas and rounded once.
+// flagged stale instead of presenting a wrong, zero-filled or mislabelled
+// window. The total is computed from the unrounded USDT deltas, rounded once.
 function spotFlowFromKlines(kl, todayStr) {
   if (!Array.isArray(kl)) return null;
   const byDate = new Map();
   for (const k of kl) {
+    if (!Array.isArray(k) || !Number.isFinite(+k[0])) return null;  // unreadable feed
     const date = new Date(+k[0]).toISOString().slice(0, 10);
     if (byDate.has(date)) return null;           // duplicated day: broken feed
-    byDate.set(date, { qv: +k[7], tbq: +k[10] });
+    byDate.set(date, { qv: parseVol(k[7]), tbq: parseVol(k[10]) });
   }
   const end = Date.parse(todayStr + 'T00:00:00Z') - 86400000;
   const days = [];
@@ -115,8 +126,7 @@ function spotFlowFromKlines(kl, todayStr) {
   for (let i = 4; i >= 0; i--) {                 // the 5 days ending yesterday UTC
     const date = new Date(end - i * 86400000).toISOString().slice(0, 10);
     const d = byDate.get(date);
-    if (!d || !Number.isFinite(d.qv) || !Number.isFinite(d.tbq)
-        || d.qv < 0 || d.tbq < 0 || d.tbq > d.qv) return null;
+    if (!d || d.qv === null || d.tbq === null || d.qv <= 0 || d.tbq > d.qv) return null;
     const deltaUsdt = 2 * d.tbq - d.qv;
     totalUsdt += deltaUsdt;
     days.push({ date, delta_usdt_m: Math.round(deltaUsdt / 1e6 * 10) / 10 });
@@ -137,6 +147,17 @@ function mergeObservationLog(prevObs, days) {
     .map(date => ({ date, delta_usdt_m: byDate.get(date) }));
 }
 
+// Trial accounting: the trial needs OBS_TRIAL_DAYS VALID daily observations
+// counted from the actual trial start — log entries dated on/after
+// observation_started. Seed days observed before the start don't qualify,
+// duplicate runs can't double-count (the log holds one entry per date), and
+// failed collection days simply have no entry (a day later backfilled by a
+// valid 5-day window becomes a valid observation of that day). While fewer
+// than OBS_TRIAL_DAYS days qualify, observe_until is the PROJECTED completion
+// (expected + days still needed), so outages extend the period automatically;
+// once enough days qualify, it fixes to the date the requirement was met and
+// trial_complete is stamped. Completion only ever flags — activating spot
+// flow in the signal still requires the owner's explicit approval.
 function buildSpotObservation(flow, expected, prev) {
   const prevObs = prev && prev.spot_flow_observation;
   if (!flow) return prevObs ? {
@@ -144,9 +165,17 @@ function buildSpotObservation(flow, expected, prev) {
     note: 'feed unavailable this run - held values, still NOT used by the signal',
   } : null;
   const started = (prevObs && prevObs.observation_started) || expected;
-  const observeUntil = new Date(Date.parse(started + 'T00:00:00Z')
-    + OBS_TRIAL_DAYS * 86400000).toISOString().slice(0, 10);
-  const log = mergeObservationLog(prevObs, flow.days);
+  // Once the trial has completed, the log is the trial's record and freezes:
+  // later runs must not grow it into the capped merge and trim away early
+  // qualifying days (which would un-complete a completed trial).
+  const log = (prevObs && prevObs.trial_complete && Array.isArray(prevObs.log))
+    ? prevObs.log : mergeObservationLog(prevObs, flow.days);
+  const qualifying = log.filter(e => e.date >= started);
+  const complete = qualifying.length >= OBS_TRIAL_DAYS;
+  const observeUntil = complete
+    ? qualifying[OBS_TRIAL_DAYS - 1].date
+    : new Date(Date.parse(expected + 'T00:00:00Z')
+        + (OBS_TRIAL_DAYS - qualifying.length) * 86400000).toISOString().slice(0, 10);
   return {
     mode: 'observation',
     venue: 'Binance BTCUSDT spot (single venue, ~1/3 of global spot)',
@@ -157,8 +186,10 @@ function buildSpotObservation(flow, expected, prev) {
     log,
     log_days: log.length,
     observation_started: started,
+    required_days: OBS_TRIAL_DAYS,
+    qualifying_days: qualifying.length,
     observe_until: observeUntil,
-    trial_complete: expected >= observeUntil,
+    trial_complete: complete,
     note: OBS_NOTE,
   };
 }

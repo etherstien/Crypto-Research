@@ -141,9 +141,14 @@ assert.deepEqual(o.days.map(d => d.delta_usdt_m), [400, -400, 0, 300, 100],
 assert.equal(o.total_usdt_m, 400);
 assert.match(o.venue, /single venue/);
 assert.match(o.basis, /USDT/, 'basis names the quote unit');
-assert.equal(o.observe_until,
-  new Date(Date.parse(o.observation_started + 'T00:00:00Z') + 30 * 86400000).toISOString().slice(0, 10),
-  '30-day observation window stamped');
+// Trial accounting: only days on/after the actual start qualify — the 4 seed
+// days before observation_started (2026-12-19) are excluded. 1 of 30 days
+// qualifies, so completion projects 29 days past the current expected date,
+// and the trial is not complete.
+assert.equal(o.observation_started, '2026-12-19');
+assert.equal(o.required_days, 30);
+assert.equal(o.qualifying_days, 1, 'seed days before the trial start do not qualify');
+assert.equal(o.observe_until, '2027-01-17', 'projected completion = expected + days still needed');
 assert.equal(o.trial_complete, false);
 // Engine isolation: the result (signal, context, brief) must be byte-identical
 // with and without the observation — it can never move the action.
@@ -172,6 +177,22 @@ const bad = JSON.parse(fs.readFileSync(spotKl, 'utf8'));
 bad[3][10] = String(2e9);                       // takerBuyQuote > quoteVolume
 assert.equal(runSpot('s_bad', null, write('spot_bad.json', bad)).spot_flow_observation,
   null, 'takerBuy above total volume rejected');
+
+// Strict volume parsing: null, blank and zero volumes are MISSING data and
+// must reject the window (never coerce to a zero flow) — with no previous
+// observation the snapshot carries none at all.
+for (const [label, value, idx] of [
+  ['null quoteVolume', null, 7],
+  ['blank takerBuyQuote', '  ', 10],
+  ['zero quoteVolume', '0', 7],
+  ['non-numeric quoteVolume', 'n/a', 7],
+]) {
+  const broken = JSON.parse(fs.readFileSync(spotKl, 'utf8'));
+  broken[3][idx] = value;                       // 2026-12-17, inside the window
+  const s = runSpot('s_' + idx + String(label).replace(/\W/g, ''), null,
+    write(`spot_${label.replace(/\W/g, '_')}.json`, broken));
+  assert.equal(s.spot_flow_observation, null, label + ' -> window rejected, never zero');
+}
 
 // USDT accuracy: the 5-day total comes from the unrounded USDT deltas and is
 // rounded once — five days of +140k USDT each total 0.7M, not the 0.5M a sum
@@ -217,6 +238,55 @@ assert.deepEqual(nextObs.log.map(e => e.date),
 assert.equal(nextObs.log_days, 6);
 assert.equal(nextObs.log[5].delta_usdt_m, 200);
 assert.equal(nextObs.observation_started, o.observation_started, 'trial start never moves');
+assert.equal(nextObs.qualifying_days, 2);
+assert.equal(nextObs.observe_until, '2027-01-17',
+  'with no missed day the projected completion holds steady');
+
+// Automatic extension: a missed collection day (outside any later 5-day
+// window) lowers the qualifying count, so the projected completion moves out
+// by exactly the missed day; it is never shortened.
+const spotKl3 = write('spot3.json', [
+  kl('2026-12-21', 2e9, 1.2e9), kl('2026-12-22', 2e9, 0.8e9), kl('2026-12-23', 1e9, 0.5e9),
+  kl('2026-12-24', 3e9, 1.65e9), kl('2026-12-25', 2e9, 1.05e9), kl('2026-12-26', 9e9, 9e9),
+]);
+const bGap = write('bars_gap.json', mkBars('2026-12-25', [floor - 900, floor - 950, floor - 940]));
+const outGap = path.join(TMP, 's_gaprun.json');
+execFileSync('node', [COLLECTOR, '--bars', bGap, '--today', '2026-12-26',
+  '--now', '2026-12-26T07:00:00Z', '--out', outGap,
+  '--prev', write('prev_gaprun.json', obs), '--spot', spotKl3], { stdio: 'pipe' });
+const gapObs = load(outGap).spot_flow_observation;
+assert.deepEqual(gapObs.log.map(e => e.date).slice(-6),
+  ['2026-12-19', '2026-12-21', '2026-12-22', '2026-12-23', '2026-12-24', '2026-12-25'],
+  '2026-12-20 was never collected and stays out of the record');
+assert.equal(gapObs.qualifying_days, 6, 'the missed day does not qualify');
+assert.equal(gapObs.observe_until, '2027-01-18',
+  'projected completion extended by exactly the missed day');
+
+// Trial completion: 30 qualifying days flag trial_complete, observe_until
+// fixes to the day the requirement was met, the log freezes as the trial's
+// record on later runs — and the engine still never sees any of it.
+const histLog = [];
+for (let t = Date.parse('2026-11-20T00:00:00Z'); t <= Date.parse('2026-12-19T00:00:00Z'); t += 86400000)
+  histLog.push({ date: new Date(t).toISOString().slice(0, 10), delta_usdt_m: 1 });
+const prevFull = { spot_flow_observation: {
+  mode: 'observation', observation_started: '2026-11-20', log: histLog } };
+const full = runSpot('s_full', write('prev_full.json', prevFull), spotKl);
+const fullNoSpot = runSpot('s_fullnospot', write('prev_full2.json', prevFull), null);
+const fo = full.spot_flow_observation;
+assert.equal(fo.qualifying_days, 30);
+assert.equal(fo.trial_complete, true);
+assert.equal(fo.observe_until, '2026-12-19', 'completion date = 30th qualifying day');
+assert.equal(core(full), core(fullNoSpot), 'a complete trial still never reaches the engine');
+assert.ok(full.result.context.missing.includes('spot flow'),
+  'spot flow is never auto-activated: still a missing input after completion');
+const outFroz = path.join(TMP, 's_frozen.json');
+execFileSync('node', [COLLECTOR, '--bars', bD1, '--today', '2026-12-21',
+  '--now', '2026-12-21T07:00:00Z', '--out', outFroz,
+  '--prev', write('prev_frozen.json', full), '--spot', spotKl2], { stdio: 'pipe' });
+const froz = load(outFroz).spot_flow_observation;
+assert.deepEqual(froz.log, fo.log, 'completed trial log is frozen');
+assert.equal(froz.trial_complete, true);
+assert.equal(froz.observe_until, '2026-12-19', 'completion date stable after the trial');
 
 fs.rmSync(TMP, { recursive: true, force: true });
 console.log('check-collector: all range-persistence and observation cases passed');
