@@ -6,6 +6,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import cycle_monitor as cm
+_orig_fetch_etf_flows = cm.fetch_etf_flows   # scenario G re-tests the real parser
 import rotation_monitor as rm
 import screener as sc
 
@@ -95,13 +96,16 @@ daily_B += [range_high_B + 950]        # forming candle — gates must ignore it
 # weekly: closed weeks above realized price AND above a low 50W EMA
 weekly_B = [40000 + i * 60 for i in range(300)]                 # rising -> closes > EMA
 sth_B = range_high_B - 200                                      # reclaimed by last closes
-etf_B = []
+# last 20 ACTUAL US sessions ending 2026-12-29, walked back over the market
+# calendar (Christmas + weekends excluded) so the producer's session-window
+# validation sees real published-session shape
 import datetime as _dt
-d0 = _dt.date(2026, 11, 30)
-for wk in range(4):                                             # 4 completed weeks
-    for dow in range(5):
-        d = d0 + _dt.timedelta(days=wk * 7 + dow)
+etf_B, d = [], _dt.date(2026, 12, 29)
+while len(etf_B) < 20:
+    if cm._is_session(d):
         etf_B.append({"date": d.strftime("%d %b %Y"), "net_usd_m": 300.0})
+    d -= _dt.timedelta(days=1)
+etf_B.reverse()
 oi_B = {"chg_7d": -3.0, "chg_30d": -12.0, "source": "binance"}
 fng_B = {"value": 45, "label": "Neutral", "sub25_streak_days": 0}
 stub_cycle(daily_B, weekly_B, 45000.0, sth_B, oi_B, fng_B, [0.00002] * 90, etf_B, premium=0.05)
@@ -114,6 +118,11 @@ check("B: G2 ETF+funding CLOSED", stat["g2"] == "CLOSED", gB["gates"][1]["value"
 check("B: G3 STH reclaim CLOSED", stat["g3"] == "CLOSED", gB["gates"][2]["value"])
 check("B: G4 leverage CLOSED", stat["g4"] == "CLOSED", gB["gates"][3]["value"])
 check("B: all_closed flips", gB["all_closed"] is True)
+check("B: kill check was evaluated (live realized price + completed week)",
+      gB["kill_evaluated"] is True)
+winB = res_B["metrics"]["etf_window"]
+check("B: producer validates the ETF session window (real sessions -> ok)",
+      winB["status"] == "ok", winB["reason"])
 check("B: a future recovery qualifies with no constant edited",
       True)  # by construction: scenario B closed all gates on synthetic data only
 
@@ -270,6 +279,64 @@ res_F = cm.run_monitor()
 g1_F = next(g for g in res_F["gates"]["gates"] if g["key"] == "g1")
 check("F: forming-candle-only breakout does NOT close G1", g1_F["status"] == "OPEN",
       g1_F["value"])
+
+# ---------------------------------------------------------------------------
+# Scenario G — kill-check validity: a missing or fallback realized price must
+# read "not evaluated" (upgrades frozen), never "not killed". Producer and
+# consumer tested together: the same payloads are fed to the frontend's
+# marketEligibility in the fixture-regeneration step.
+# ---------------------------------------------------------------------------
+# G1: realized-price feed fully down -> static fallback in use (rp_live False)
+stub_cycle(daily_B, weekly_B, None, sth_B, oi_B, fng_B, [0.00002] * 90, etf_B,
+           premium=0.05)
+res_G = cm.run_monitor()
+gG = res_G["gates"]
+check("G: feed down -> kill check NOT evaluated", gG["kill_evaluated"] is False)
+check("G: unevaluated kill reads not-killed-but-frozen, not killed",
+      gG["killed"] is False)
+check("G: all_closed impossible with the risk check unevaluated (gates would close)",
+      gG["all_closed"] is False,
+      f"closed={gG['closed']}")
+check("G: starter withheld with the risk check unevaluated", gG["starter"] is False)
+check("G: verdict says the risk check was not evaluated",
+      "RISK CHECK NOT EVALUATED" in gG["verdict"], gG["verdict"][:90])
+check("G: payload still marks the fallback as not live",
+      res_G["metrics"]["realized_price_live"] is False)
+
+# G2: direct producer calls — each missing observation independently blocks
+gates_no_rp = cm.evaluate_gates(daily_B, weekly_B, [0.00002] * 90, etf_B,
+                                oi=oi_B, premium=0.05, sth=sth_B,
+                                realized_price=None)
+check("G: evaluate_gates(realized_price=None) -> not evaluated",
+      gates_no_rp["kill_evaluated"] is False and gates_no_rp["all_closed"] is False)
+gates_fallback = cm.evaluate_gates(daily_B, weekly_B, [0.00002] * 90, etf_B,
+                                   oi=oi_B, premium=0.05, sth=sth_B,
+                                   realized_price=49500.0, realized_price_live=False)
+check("G: static fallback realized price -> not evaluated",
+      gates_fallback["kill_evaluated"] is False and gates_fallback["all_closed"] is False)
+gates_no_wk = cm.evaluate_gates(daily_B, [weekly_B[-1]], [0.00002] * 90, etf_B,
+                                oi=oi_B, premium=0.05, sth=sth_B,
+                                realized_price=45000.0)
+check("G: no completed weekly close -> not evaluated",
+      gates_no_wk["kill_evaluated"] is False and gates_no_wk["killed"] is False)
+
+# G3: ETF pending-row handling — an all-dashes row whose total displays 0.0
+# must be dropped as pending; a reported zero with issuer numbers is valid.
+import re as _re
+_html = """
+<table>
+<tr><td>28 Dec 2026</td><td>120.5</td><td>27.3</td><td>0.0</td><td>147.8</td></tr>
+<tr><td>29 Dec 2026</td><td>-12.7</td><td>0.0</td><td>0.0</td><td>-12.7</td></tr>
+<tr><td>30 Dec 2026</td><td>-</td><td>-</td><td>-</td><td>0.0</td></tr>
+</table>"""
+class _Resp:  # minimal response stub
+    text = _html
+cm._get = lambda url, **k: _Resp()
+flows_G = _orig_fetch_etf_flows()            # the real parser (stub_cycle replaced cm's)
+check("G: pending all-dashes row (total shows 0.0) is excluded",
+      all(f["date"] != "30 Dec 2026" for f in flows_G), str(flows_G))
+check("G: completed rows parse, reported values intact",
+      len(flows_G) == 2 and flows_G[-1]["net_usd_m"] == -12.7, str(flows_G))
 
 print()
 print("FAILED:" if FAIL else "ALL PASSED", FAIL if FAIL else f"({len(FAIL)} failures)")

@@ -38,6 +38,7 @@ Usage:
   Flask: GET /api/cycle
 """
 
+import datetime as dt
 import json
 import os
 import re
@@ -295,9 +296,130 @@ def _funding_ann(rates):
     return round(sum(rates) / len(rates) * 3 * 365 * 100, 2)
 
 
+# ── US market calendar ────────────────────────────────────────────────────
+# ETF flows exist only for completed US trading sessions, so the five-session
+# demand window must be validated against the exchange calendar, not against
+# calendar days (five "distinct ordered dates" spanning Christmas and a
+# weekend are not five sessions). NYSE full-day closures, 2024-2028; early
+# closes (e.g. Christmas Eve) are still sessions. A matching table lives in
+# web/eligibility.js and a test asserts the two stay identical. Dates outside
+# CAL_MIN..CAL_MAX cannot be validated -> status "unknown" -> consumers
+# freeze upgrades (fail closed) until the table is extended.
+NYSE_HOLIDAYS = {
+    "2024-01-01", "2024-01-15", "2024-02-19", "2024-03-29", "2024-05-27",
+    "2024-06-19", "2024-07-04", "2024-09-02", "2024-11-28", "2024-12-25",
+    "2025-01-01", "2025-01-09", "2025-01-20", "2025-02-17", "2025-04-18",
+    "2025-05-26", "2025-06-19", "2025-07-04", "2025-09-01", "2025-11-27",
+    "2025-12-25",
+    "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25",
+    "2026-06-19", "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
+    "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31",
+    "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24",
+    "2028-01-17", "2028-02-21", "2028-04-14", "2028-05-29", "2028-06-19",
+    "2028-07-04", "2028-09-04", "2028-11-23", "2028-12-25",
+}
+CAL_MIN, CAL_MAX = "2024-01-01", "2028-12-31"
+
+
+def _is_session(d):
+    """True/False for a date inside the calendar table; None (= unknowable,
+    fail closed) outside it."""
+    iso = d.isoformat()
+    if iso < CAL_MIN or iso > CAL_MAX:
+        return None
+    return d.weekday() < 5 and iso not in NYSE_HOLIDAYS
+
+
+def _next_session(d):
+    for _ in range(10):
+        d = d + dt.timedelta(days=1)
+        s = _is_session(d)
+        if s is None:
+            return None
+        if s:
+            return d
+    return None
+
+
+def _parse_etf_date(s):
+    """Farside's '22 Dec 2026' (or ISO) -> date, else None."""
+    for fmt in ("%d %b %Y", "%Y-%m-%d"):
+        try:
+            return dt.datetime.strptime(s.strip(), fmt).date()
+        except (ValueError, AttributeError):
+            continue
+    return None
+
+
+def validate_etf_sessions(etf5, asof_date):
+    """Are these five entries the five latest completed, PUBLISHED sessions?
+    Publication cutoff: Farside's totals for session D finalize during the
+    US evening of D, i.e. by the early hours of D+1 UTC — the nightly scan
+    (06:20 UTC) therefore expects sessions strictly before its own UTC date,
+    with one session of publication lag tolerated (a pending newest row is
+    excluded by the parser, not zero-filled). Returns {"status": "ok" |
+    "unknown", "reason": ..., "expected_latest": ISO} and never guesses:
+    anything that cannot be established reads unknown, and consumers freeze."""
+    out = {"status": "unknown", "reason": "", "expected_latest": None}
+    # expected newest published session = last session before the scan's UTC date
+    probe, expected = asof_date, None
+    for _ in range(10):
+        probe = probe - dt.timedelta(days=1)
+        s = _is_session(probe)
+        if s is None:
+            out["reason"] = "scan date outside the market-calendar table"
+            return out
+        if s:
+            expected = probe
+            break
+    if expected is None:
+        out["reason"] = "could not establish the expected session window"
+        return out
+    out["expected_latest"] = expected.isoformat()
+    if not etf5 or len(etf5) != 5:
+        out["reason"] = f"need 5 published sessions, have {len(etf5 or [])}"
+        return out
+    ds = [_parse_etf_date(f.get("date", "")) for f in etf5]
+    if any(d is None for d in ds):
+        out["reason"] = "unparseable session date"
+        return out
+    for d in ds:
+        s = _is_session(d)
+        if s is None:
+            out["reason"] = f"{d.isoformat()} outside the market-calendar table"
+            return out
+        if not s:
+            out["reason"] = f"{d.isoformat()} is not a trading session"
+            return out
+    for a, b in zip(ds, ds[1:]):
+        if _next_session(a) != b:
+            out["reason"] = (f"sessions not consecutive: missing session(s) "
+                             f"between {a.isoformat()} and {b.isoformat()}")
+            return out
+    if ds[-1] > expected:
+        out["reason"] = f"newest session {ds[-1].isoformat()} is in the future"
+        return out
+    # one session of publication lag tolerated; older than that is stale
+    if ds[-1] != expected and _next_session(ds[-1]) != expected:
+        out["reason"] = (f"window stale: newest published session {ds[-1].isoformat()}, "
+                         f"expected {expected.isoformat()}")
+        return out
+    out["status"] = "ok"
+    out["reason"] = (f"5 consecutive sessions ending {ds[-1].isoformat()} "
+                     f"(expected latest {expected.isoformat()})")
+    return out
+
+
+_NUM_RE = re.compile(r"^-?\(?\d[\d,]*\.?\d*\)?$")
+
+
 def fetch_etf_flows(sessions=30):
     """Best-effort scrape of Farside's BTC ETF flow table -> last N daily totals
-    (30 by default so the gates can aggregate weekly; the checklist uses 5)."""
+    (30 by default so the gates can aggregate weekly; the checklist uses 5).
+    A row whose issuer cells are all dashes/blank is PENDING — the total column
+    can display 0.0 before any issuer has reported, which must not parse as a
+    genuine zero-flow session. A row where issuers reported and the net is
+    0.0 is a valid zero."""
     r = _get("https://farside.co.uk/btc/")
     if r is None:
         return None
@@ -309,6 +431,10 @@ def fetch_etf_flows(sessions=30):
                      for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row, re.S)]
             if not cells or not re.match(r"\d{1,2} \w{3} \d{4}", cells[0]):
                 continue
+            issuers = cells[1:-1]
+            reported = sum(1 for c in issuers if _NUM_RE.match(c.replace(" ", "")))
+            if issuers and reported == 0:
+                continue                      # pending publication, not a zero
             total = cells[-1].replace(",", "").replace("(", "-").replace(")", "")
             try:
                 flows.append({"date": cells[0], "net_usd_m": float(total)})
@@ -416,7 +542,8 @@ def _sig(key, name, value, status, detail):
 # ---------------------------------------------------------------------------
 
 def evaluate_gates(daily, weekly, funding_rates, etf_flows,
-                   oi=None, premium=None, sth=None, realized_price=None):
+                   oi=None, premium=None, sth=None, realized_price=None,
+                   realized_price_live=True):
     """The four upside-confirmation gates, every level derived from the data
     each run (completed observations only — no calendar events, no frozen
     price levels). Statuses: CLOSED (condition met), OPEN (not yet), KILLED
@@ -433,7 +560,13 @@ def evaluate_gates(daily, weekly, funding_rates, etf_flows,
     oi = oi or {}
     oi_7d, oi_30d, oi_src = oi.get("chg_7d"), oi.get("chg_30d"), oi.get("source")
 
-    killed = bool(realized_price and closed_w and closed_w[-1] < realized_price)
+    # The kill check is only MEANINGFUL when both observations are real: a
+    # completed weekly close and a live realized price. Missing inputs or the
+    # static fallback must read "not evaluated" (fail closed downstream),
+    # never "not killed" — bool(None and ...) silently returning False was
+    # exactly that fail-open.
+    kill_evaluated = bool(closed_w) and realized_price is not None and bool(realized_price_live)
+    killed = bool(kill_evaluated and closed_w[-1] < realized_price)
 
     # 50W-EMA progress: long-term trend context (used by G3 and the starter)
     emas = _ema_series(closed_w, G1_WEEKLY_EMA_LEN)
@@ -544,10 +677,12 @@ def evaluate_gates(daily, weekly, funding_rates, etf_flows,
 
     gates = [g1, g2, g3, g4]
     n_closed = sum(1 for g in gates if g["status"] == "CLOSED")
-    all_closed = n_closed == 4 and not killed
+    # Upgrades are permitted only when the risk check was evaluated AND clear:
+    # four closed gates with the kill check unevaluated is not a flip.
+    all_closed = n_closed == 4 and kill_evaluated and not killed
     early_warning = (spot_led and (px_14d or 0) > 0 and len(weeks) >= 2
                      and weeks[-1][1] > 0 and weeks[-1][1] >= weeks[-2][1])
-    starter = consec >= 2 and not killed
+    starter = consec >= 2 and kill_evaluated and not killed
 
     if killed:
         verdict = (f"GATES KILLED — the last completed weekly close (${closed_w[-1]:,.0f}) is "
@@ -559,6 +694,10 @@ def evaluate_gates(daily, weekly, funding_rates, etf_flows,
                    "re-anchor the tranche ladder off the new range. The unfilled zones are sunk cost.")
     else:
         verdict = (f"{n_closed}/4 gates closed."
+                   + ("" if kill_evaluated else
+                      " RISK CHECK NOT EVALUATED — the weekly-close-vs-realized-price kill "
+                      "condition could not be observed this run (feed down or fallback value "
+                      "in use), so upgrade states are withheld until it can be.")
                    + (" EARLY WARNING live: funding flat while price grinds higher on rising ETF "
                       "inflows — squeezes exhaust, spot bids persist; gates are closing early."
                       if early_warning else "")
@@ -632,7 +771,8 @@ def evaluate_gates(daily, weekly, funding_rates, etf_flows,
     return {
         "gates": gates, "closed": n_closed, "all_closed": all_closed,
         "supporting": supporting, "drivers": drivers,
-        "killed": killed, "early_warning": early_warning, "starter": starter,
+        "killed": killed, "kill_evaluated": kill_evaluated,
+        "early_warning": early_warning, "starter": starter,
         "ema50w": round(ema50w, 0) if ema50w else None,
         "weeks_above_50w": consec,
         "range_high": round(range_high, 0) if range_high else None,
@@ -854,6 +994,11 @@ def run_monitor():
             "funding_30d_ann_pct": funding,
             "fear_greed": fng,
             "etf_last5": etf5,
+            # Is etf_last5 the five latest completed, PUBLISHED US sessions?
+            # Consumers must freeze flow-based upgrades unless this is "ok"
+            # (and re-validate the dates themselves — defense in depth).
+            "etf_window": validate_etf_sessions(
+                etf5, datetime.now(timezone.utc).date()),
         },
         "signals": signals,
         "fired": fired,
@@ -862,7 +1007,8 @@ def run_monitor():
         "gates": evaluate_gates(daily, weekly, funding_rates, etf,
                                 oi=fetch_open_interest(daily),
                                 premium=fetch_coinbase_premium(),
-                                sth=sth, realized_price=realized_price),
+                                sth=sth, realized_price=realized_price,
+                                realized_price_live=rp_live),
     }
 
     try:
