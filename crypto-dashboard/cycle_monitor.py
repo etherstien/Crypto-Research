@@ -4,9 +4,11 @@ BTC Cycle Monitor
 
 Computes the bottom-detection checklist from the July 2026 cycle research:
 which signals that marked the 2015 / 2018 / 2022 bear-market lows have fired
-this cycle, the two "referee lines" that resolve the bottomed-already vs
-Q4-2026-low debate, and the historical template window (top + 363-410 days
-= Oct 4 - Nov 20, 2026).
+this cycle (MVRV<1 and NUPL<0 are one condition — NUPL = 1 − 1/MVRV — and
+are scored once), the "referee lines", and the four rolling upside gates
+(Dec-2026 revision: every gate level is derived from completed observations
+each run; the Aug-2026 event-and-deadline gates are archived — once their
+dates passed they could never close again).
 
 All data sources are free and keyless:
   - CoinMetrics Community API : price, market cap, realized cap
@@ -21,19 +23,22 @@ All data sources are free and keyless:
   - Farside Investors         : recent spot-ETF net flows (best-effort
                                 scrape; NA if blocked)
 
-Referee lines (constants below, revisit as on-chain levels drift):
-  - RECLAIM  ~$69k  short-term-holder realized price. Weekly closes above,
-    with sustained ETF inflows => the Jul 1 low ($57.7k) was the bottom.
-  - CAPITULATION = live realized price (~$52.5k). Weekly close below =>
-    bear case vindicated; $45-55k template zone in play.
+Referee lines (fetched live each run; constants below are fallbacks only):
+  - RECLAIM = live short-term-holder realized price (cost basis). Closes
+    above it confirm the trend (Gate 3).
+  - CAPITULATION = live realized price. Weekly close below => capitulation
+    regime; all upside gates are killed until it is reclaimed.
   - DEEP FLOOR ~$49.7k long-term-holder realized price (2015/2018/2022
     capitulation marker).
+  - CYCLE LOW is computed as the lowest daily close since the top — a low
+    is invalidated the moment price trades below it, never cited after.
 
 Usage:
   python cycle_monitor.py       # prints the checklist, writes cycle_cache.json
   Flask: GET /api/cycle
 """
 
+import datetime as dt
 import json
 import os
 import re
@@ -51,25 +56,29 @@ except ImportError:
 
 CACHE_PATH = os.path.join(os.path.dirname(__file__), "cycle_cache.json")
 
-# Referee lines from the Jul-2026 research pass (update as cohort data moves)
-STH_REALIZED_PRICE = 69000.0    # short-term-holder cost basis (reclaim line)
+# Referee-line FALLBACKS (live cohort data is fetched each run; these are
+# used only when the feed is down — refresh when they drift)
+STH_REALIZED_PRICE = 57200.0    # short-term-holder cost basis (reclaim line), Dec-2026
 LTH_REALIZED_PRICE = 49700.0    # long-term-holder cost basis (deep floor)
-CYCLE_LOW = 57717.0             # Jul 1 2026 low
 CYCLE_TOP = 126296.0            # Oct 6 2025 top
-WINDOW_START = "2026-10-04"     # top + 363 days
+CYCLE_TOP_DATE = "2025-10-06"
+WINDOW_START = "2026-10-04"     # top + 363 days (historical template; archived once closed)
 WINDOW_END = "2026-11-20"       # top + 410 days
 
-# ── Upside-confirmation gates (Aug-2026 "four gates" framework) ─────────────
+# ── Upside-confirmation gates (rolling framework, Dec-2026 revision) ─────────
 # The bottom checklist only fires if price goes LOWER — in a V-recovery it
-# reads 1/9 forever and the model can never say "get in". These gates are the
-# other half: what must be TRUE to declare the low in and redeploy with the
-# lower zones unfilled. All four closing = flip. Thresholds are thesis
-# parameters from the Aug-2026 read ($7.2B shorts liquidated = squeeze fuel
-# spent; whatever moves price next is closer to real demand) — revisit as the
-# structure moves.
-G1_WEEKLY_EMA_LEN = 50          # 50-week EMA, the 2022-fakeout killer line
-G1_CLOSES_NEEDED = 3            # 2022 managed exactly 2 closes above; 3 has no bear precedent
-G1_SUPPLY_SHELF = 84500.0       # low-$80s overhead supply; weekly close above = sellers absorbed
+# reads low forever and the model can never say "get in". These gates are the
+# other half: what must be TRUE to treat the low as in. All four closing =
+# flip. The Aug-2026 version anchored them to calendar events (PCE, FOMC, a
+# Sep-30 deadline) and fixed price levels ($84.5k shelf, $72k kill); once
+# those dates passed and levels broke, the gates were permanently dead and
+# all_closed was unreachable. This revision derives every level from the data
+# each run — completed observations only — so a future recovery can qualify
+# without rewriting past outcomes. Thresholds are starting rules to backtest.
+G1_WEEKLY_EMA_LEN = 50          # 50-week EMA — long-term trend context (G3)
+G1_CLOSES_NEEDED = 3            # weekly closes above it: 2022's fakeout died at 2
+G1_BREAKOUT_LOOKBACK = 30       # completed days that define the current range
+G1_BREAKOUT_CLOSES = 2          # daily closes above the range high = early recovery
 G2_ETF_WEEKLY_USD_M = 1000.0    # ETF net inflows >= $1B/week...
 G2_ETF_WEEKS_NEEDED = 3         # ...for 3 consecutive completed weeks (regime, not spike)
 # Perp funding sits at ~+0.01%/8h (~11% ann.) when longs/shorts are BALANCED —
@@ -77,13 +86,8 @@ G2_ETF_WEEKS_NEEDED = 3         # ...for 3 consecutive completed weeks (regime, 
 # holds; re-levered shows as 20%+ ann. (Recalibrated 2026-08-26 from 5.0,
 # which was stricter than neutral and near-unpassable in a rising market.)
 G2_FUNDING_FLAT_MAX = 12.0
-G3_EVENTS = [                   # (date, name, floor BTC must hold after it)
-    ("2026-08-28", "PCE print", 75000.0),
-    ("2026-09-16", "FOMC decision", 70000.0),
-]
-G4_HOLD_LINE = 75000.0          # still above this at the deadline = bears out of window
-G4_DEADLINE = "2026-09-30"      # Q4-flush window (Cowen/Brandt/Martinez cluster early-mid Oct)
-KILL_WEEKLY_CLOSE = 72000.0     # weekly close below = Gate 1 dead, lower zones live again
+G3_RECLAIM_CLOSES = 2           # daily closes above live STH cost basis = trend reclaim
+G4_OI_RISE_MAX = 5.0            # 30d BTC-denominated OI growth above this = re-levering
 KILL_FUNDING_ANN = 20.0         # ~2x neutral with price flat = re-levered, not demand
 
 
@@ -203,26 +207,41 @@ def _bg_last(path):
     return None
 
 
-def fetch_onchain_metrics():
+def fetch_onchain_metrics(price=None):
     """MVRV / NUPL / realized price with fallback chain:
-    CoinMetrics community API (403s GitHub runners) -> bitcoin-data.com."""
+    CoinMetrics community API (403s GitHub runners) -> bitcoin-data.com.
+
+    MVRV and NUPL are DERIVED from realized price and the live spot price
+    whenever realized price is available: for the same supply and timestamp,
+    MVRV = spot / realized price and NUPL = 1 - 1/MVRV exactly. Fetching the
+    three series independently (the old behavior) mixed vintages — the page
+    once showed MVRV 0.95 next to a price/realized-price pair implying 0.986.
+    Deriving keeps every displayed number consistent with every other, and
+    saves two bitcoin-data.com calls against its 8-req/hour quota."""
     cm = fetch_coinmetrics_latest()
     if cm:
-        mvrv = cm["mcap"] / cm["rcap"]
-        return {"mvrv": mvrv, "nupl": 1 - 1 / mvrv,
-                "realized_price": cm["rcap"] * cm["price"] / cm["mcap"],
+        # rcap * PriceUSD / mcap == rcap / supply == realized price, exactly
+        rp = cm["rcap"] * cm["price"] / cm["mcap"]
+        p = price or cm["price"]
+        mvrv = p / rp
+        return {"mvrv": mvrv, "nupl": 1 - 1 / mvrv, "realized_price": rp,
                 "source": "coinmetrics"}
+    rp = _bg_last("realized-price")
+    if rp is not None and not (5000 < rp < 500000):   # garbage guard
+        rp = None
+    if rp is not None and price:
+        mvrv = price / rp
+        return {"mvrv": mvrv, "nupl": 1 - 1 / mvrv, "realized_price": rp,
+                "source": "bitcoin-data.com (derived)"}
+    # last resort: fetch the ratio series directly (vintages may differ)
     mvrv = _bg_last("mvrv")
     nupl = _bg_last("nupl")
-    rp = _bg_last("realized-price")
     if nupl is not None and abs(nupl) > 1.5:   # served as % instead of fraction
         nupl /= 100.0
     if nupl is None and mvrv:
         nupl = 1 - 1 / mvrv
     if mvrv is None and nupl is not None and nupl < 1:
         mvrv = 1 / (1 - nupl)
-    if rp is not None and not (5000 < rp < 500000):   # garbage guard
-        rp = None
     if mvrv is not None or nupl is not None or rp is not None:
         return {"mvrv": mvrv, "nupl": nupl, "realized_price": rp,
                 "source": "bitcoin-data.com"}
@@ -277,9 +296,130 @@ def _funding_ann(rates):
     return round(sum(rates) / len(rates) * 3 * 365 * 100, 2)
 
 
+# ── US market calendar ────────────────────────────────────────────────────
+# ETF flows exist only for completed US trading sessions, so the five-session
+# demand window must be validated against the exchange calendar, not against
+# calendar days (five "distinct ordered dates" spanning Christmas and a
+# weekend are not five sessions). NYSE full-day closures, 2024-2028; early
+# closes (e.g. Christmas Eve) are still sessions. A matching table lives in
+# web/eligibility.js and a test asserts the two stay identical. Dates outside
+# CAL_MIN..CAL_MAX cannot be validated -> status "unknown" -> consumers
+# freeze upgrades (fail closed) until the table is extended.
+NYSE_HOLIDAYS = {
+    "2024-01-01", "2024-01-15", "2024-02-19", "2024-03-29", "2024-05-27",
+    "2024-06-19", "2024-07-04", "2024-09-02", "2024-11-28", "2024-12-25",
+    "2025-01-01", "2025-01-09", "2025-01-20", "2025-02-17", "2025-04-18",
+    "2025-05-26", "2025-06-19", "2025-07-04", "2025-09-01", "2025-11-27",
+    "2025-12-25",
+    "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25",
+    "2026-06-19", "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
+    "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31",
+    "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24",
+    "2028-01-17", "2028-02-21", "2028-04-14", "2028-05-29", "2028-06-19",
+    "2028-07-04", "2028-09-04", "2028-11-23", "2028-12-25",
+}
+CAL_MIN, CAL_MAX = "2024-01-01", "2028-12-31"
+
+
+def _is_session(d):
+    """True/False for a date inside the calendar table; None (= unknowable,
+    fail closed) outside it."""
+    iso = d.isoformat()
+    if iso < CAL_MIN or iso > CAL_MAX:
+        return None
+    return d.weekday() < 5 and iso not in NYSE_HOLIDAYS
+
+
+def _next_session(d):
+    for _ in range(10):
+        d = d + dt.timedelta(days=1)
+        s = _is_session(d)
+        if s is None:
+            return None
+        if s:
+            return d
+    return None
+
+
+def _parse_etf_date(s):
+    """Farside's '22 Dec 2026' (or ISO) -> date, else None."""
+    for fmt in ("%d %b %Y", "%Y-%m-%d"):
+        try:
+            return dt.datetime.strptime(s.strip(), fmt).date()
+        except (ValueError, AttributeError):
+            continue
+    return None
+
+
+def validate_etf_sessions(etf5, asof_date):
+    """Are these five entries the five latest completed, PUBLISHED sessions?
+    Publication cutoff: Farside's totals for session D finalize during the
+    US evening of D, i.e. by the early hours of D+1 UTC — the nightly scan
+    (06:20 UTC) therefore expects sessions strictly before its own UTC date,
+    with one session of publication lag tolerated (a pending newest row is
+    excluded by the parser, not zero-filled). Returns {"status": "ok" |
+    "unknown", "reason": ..., "expected_latest": ISO} and never guesses:
+    anything that cannot be established reads unknown, and consumers freeze."""
+    out = {"status": "unknown", "reason": "", "expected_latest": None}
+    # expected newest published session = last session before the scan's UTC date
+    probe, expected = asof_date, None
+    for _ in range(10):
+        probe = probe - dt.timedelta(days=1)
+        s = _is_session(probe)
+        if s is None:
+            out["reason"] = "scan date outside the market-calendar table"
+            return out
+        if s:
+            expected = probe
+            break
+    if expected is None:
+        out["reason"] = "could not establish the expected session window"
+        return out
+    out["expected_latest"] = expected.isoformat()
+    if not etf5 or len(etf5) != 5:
+        out["reason"] = f"need 5 published sessions, have {len(etf5 or [])}"
+        return out
+    ds = [_parse_etf_date(f.get("date", "")) for f in etf5]
+    if any(d is None for d in ds):
+        out["reason"] = "unparseable session date"
+        return out
+    for d in ds:
+        s = _is_session(d)
+        if s is None:
+            out["reason"] = f"{d.isoformat()} outside the market-calendar table"
+            return out
+        if not s:
+            out["reason"] = f"{d.isoformat()} is not a trading session"
+            return out
+    for a, b in zip(ds, ds[1:]):
+        if _next_session(a) != b:
+            out["reason"] = (f"sessions not consecutive: missing session(s) "
+                             f"between {a.isoformat()} and {b.isoformat()}")
+            return out
+    if ds[-1] > expected:
+        out["reason"] = f"newest session {ds[-1].isoformat()} is in the future"
+        return out
+    # one session of publication lag tolerated; older than that is stale
+    if ds[-1] != expected and _next_session(ds[-1]) != expected:
+        out["reason"] = (f"window stale: newest published session {ds[-1].isoformat()}, "
+                         f"expected {expected.isoformat()}")
+        return out
+    out["status"] = "ok"
+    out["reason"] = (f"5 consecutive sessions ending {ds[-1].isoformat()} "
+                     f"(expected latest {expected.isoformat()})")
+    return out
+
+
+_NUM_RE = re.compile(r"^-?\(?\d[\d,]*\.?\d*\)?$")
+
+
 def fetch_etf_flows(sessions=30):
     """Best-effort scrape of Farside's BTC ETF flow table -> last N daily totals
-    (30 by default so the gates can aggregate weekly; the checklist uses 5)."""
+    (30 by default so the gates can aggregate weekly; the checklist uses 5).
+    A row whose issuer cells are all dashes/blank is PENDING — the total column
+    can display 0.0 before any issuer has reported, which must not parse as a
+    genuine zero-flow session. A row where issuers reported and the net is
+    0.0 is a valid zero."""
     r = _get("https://farside.co.uk/btc/")
     if r is None:
         return None
@@ -291,6 +431,10 @@ def fetch_etf_flows(sessions=30):
                      for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row, re.S)]
             if not cells or not re.match(r"\d{1,2} \w{3} \d{4}", cells[0]):
                 continue
+            issuers = cells[1:-1]
+            reported = sum(1 for c in issuers if _NUM_RE.match(c.replace(" ", "")))
+            if issuers and reported == 0:
+                continue                      # pending publication, not a zero
             total = cells[-1].replace(",", "").replace("(", "-").replace(")", "")
             try:
                 flows.append({"date": cells[0], "net_usd_m": float(total)})
@@ -301,18 +445,28 @@ def fetch_etf_flows(sessions=30):
         return None
 
 
-def fetch_open_interest_7d(daily):
-    """7d % change in BTC-denominated futures open interest.
-    Binance OI history first (451-blocked from some IPs); OKX rubik fallback,
-    whose USD-denominated OI is de-priced against the 7d price change so a
-    price move alone doesn't read as a positioning change.
-    Returns (pct_change, source) or (None, None)."""
+def fetch_open_interest(daily):
+    """7d and 30d % change in BTC-DENOMINATED futures open interest.
+    USD open interest falls when price falls even if nobody closes a
+    position, so only the BTC-terms series can say whether leverage
+    actually left (2026-12: USD OI -16.2% over a -18.9% price month =
+    BTC-terms +3.3% — the opposite of a washout).
+    Binance OI history first (native BTC units; 451-blocked from some IPs,
+    and its history window is ~30 days); OKX rubik fallback, whose
+    USD-denominated OI is de-priced against the same-horizon price change.
+    Returns {"chg_7d": pct|None, "chg_30d": pct|None, "source": str|None}."""
+    out = {"chg_7d": None, "chg_30d": None, "source": None}
     data = _get_json("https://fapi.binance.com/futures/data/openInterestHist",
-                     params={"symbol": "BTCUSDT", "period": "1d", "limit": 10})
+                     params={"symbol": "BTCUSDT", "period": "1d", "limit": 30})
     if isinstance(data, list) and len(data) >= 8:
         try:
             vals = [float(r["sumOpenInterest"]) for r in data]
-            return (vals[-1] / vals[-8] - 1) * 100, "binance"
+            out["chg_7d"] = (vals[-1] / vals[-8] - 1) * 100
+            if len(vals) >= 29 and vals[0]:
+                out["chg_30d"] = (vals[-1] / vals[0] - 1) * 100
+            out["source"] = "binance"
+            if out["chg_30d"] is not None:
+                return out
         except (KeyError, TypeError, ValueError, ZeroDivisionError):
             pass
     data = _get_json("https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-volume",
@@ -321,13 +475,24 @@ def fetch_open_interest_7d(daily):
     try:
         rows = sorted(rows, key=lambda r: int(r[0]))          # oldest first
         oi_usd = [float(r[1]) for r in rows]
-        if len(oi_usd) >= 8 and len(daily) >= 8 and oi_usd[-8] and daily[-8]:
-            usd_chg = oi_usd[-1] / oi_usd[-8] - 1
-            px_chg = daily[-1] / daily[-8] - 1
-            return ((1 + usd_chg) / (1 + px_chg) - 1) * 100, "okx"
+
+        def depriced(n):
+            if len(oi_usd) > n and len(daily) > n and oi_usd[-n - 1] and daily[-n - 1]:
+                usd_chg = oi_usd[-1] / oi_usd[-n - 1] - 1
+                px_chg = daily[-1] / daily[-n - 1] - 1
+                return ((1 + usd_chg) / (1 + px_chg) - 1) * 100
+            return None
+
+        d7, d30 = depriced(7), depriced(30)
+        if d7 is not None or d30 is not None:
+            if out["chg_7d"] is None:
+                out["chg_7d"] = d7
+            if out["chg_30d"] is None:
+                out["chg_30d"] = d30
+            out["source"] = out["source"] or "okx"
     except (TypeError, ValueError, IndexError, ZeroDivisionError):
         pass
-    return None, None
+    return out
 
 
 def fetch_coinbase_premium():
@@ -377,15 +542,33 @@ def _sig(key, name, value, status, detail):
 # ---------------------------------------------------------------------------
 
 def evaluate_gates(daily, weekly, funding_rates, etf_flows,
-                   oi_7d=None, oi_src=None, premium=None):
-    """The four upside-confirmation gates. Statuses: CLOSED (condition met),
-    OPEN (not yet), PENDING (event still ahead), KILLED (inverse tripped).
-    all_closed=True is the flip: low declared in, redeploy off the new range."""
+                   oi=None, premium=None, sth=None, realized_price=None,
+                   realized_price_live=True):
+    """The four upside-confirmation gates, every level derived from the data
+    each run (completed observations only — no calendar events, no frozen
+    price levels). Statuses: CLOSED (condition met), OPEN (not yet), KILLED
+    (regime kill tripped). all_closed=True is the flip: low declared in.
+    Kill condition (rolling): the last COMPLETED weekly close below the live
+    realized price = capitulation regime; lower tranche zones are the map."""
     price = daily[-1]
-    today = datetime.now(timezone.utc).date()
     closed_w = weekly[:-1]                    # drop the in-progress weekly candle
+    # Binance's last daily kline is the in-progress day. Every gate condition
+    # phrased as "daily closes" must use completed candles only, or a breakout
+    # registers intraday and un-registers by the close (the 6-hourly refresh
+    # makes that visible). Live price stays only in display context.
+    closed_d = daily[:-1] if len(daily) > 1 else daily
+    oi = oi or {}
+    oi_7d, oi_30d, oi_src = oi.get("chg_7d"), oi.get("chg_30d"), oi.get("source")
 
-    # ── Gate 1: price proves the level ──
+    # The kill check is only MEANINGFUL when both observations are real: a
+    # completed weekly close and a live realized price. Missing inputs or the
+    # static fallback must read "not evaluated" (fail closed downstream),
+    # never "not killed" — bool(None and ...) silently returning False was
+    # exactly that fail-open.
+    kill_evaluated = bool(closed_w) and realized_price is not None and bool(realized_price_live)
+    killed = bool(kill_evaluated and closed_w[-1] < realized_price)
+
+    # 50W-EMA progress: long-term trend context (used by G3 and the starter)
     emas = _ema_series(closed_w, G1_WEEKLY_EMA_LEN)
     ema50w = emas[-1] if emas else None
     consec = 0
@@ -393,22 +576,42 @@ def evaluate_gates(daily, weekly, funding_rates, etf_flows,
         if e is None or c <= e:
             break
         consec += 1
-    shelf_closed = closed_w[-1] > G1_SUPPLY_SHELF
-    shelf_holding = price > G1_SUPPLY_SHELF
-    g1_killed = closed_w[-1] < KILL_WEEKLY_CLOSE
-    g1_ok = consec >= G1_CLOSES_NEEDED and shelf_closed and shelf_holding
-    g1 = _sig("g1", "Price proves the level",
-              f"{consec} wkly closes > 50W EMA (${ema50w:,.0f})" if ema50w else "n/a",
-              "KILLED" if g1_killed else ("CLOSED" if g1_ok else "OPEN"),
-              f"Need {G1_CLOSES_NEEDED} consecutive — {max(0, G1_CLOSES_NEEDED - consec)} more to go "
-              f"(2022's fakeout died at 2) — then a weekly "
-              f"close over the ${G1_SUPPLY_SHELF/1000:.1f}k supply shelf that holds. "
-              f"Shelf close: {'yes' if shelf_closed else 'no'}; holding now: "
-              f"{'yes' if shelf_holding else 'no'}. Weekly close < ${KILL_WEEKLY_CLOSE/1000:.0f}k kills it.")
+
+    # ── Gate 1: early recovery — range breakout ──
+    # The range high is the max daily close of the last G1_BREAKOUT_LOOKBACK
+    # COMPLETED days before the breakout candidates, so the level is fixed by
+    # history, not by the move being judged. Deliberately has no 50W-EMA or
+    # cost-basis requirement: early recovery can register with the long-term
+    # trend still overhead (that confirmation is Gate 3's job).
+    range_high = None
+    brk = 0
+    if len(closed_d) > G1_BREAKOUT_LOOKBACK + G1_BREAKOUT_CLOSES:
+        lo = -(G1_BREAKOUT_LOOKBACK + G1_BREAKOUT_CLOSES)
+        range_high = max(closed_d[lo:-G1_BREAKOUT_CLOSES])
+        for c in closed_d[-G1_BREAKOUT_CLOSES:]:
+            if c > range_high:
+                brk += 1
+    g1_ok = range_high is not None and brk >= G1_BREAKOUT_CLOSES
+    if range_high:
+        g1_detail = (f"Range high = highest daily close of the prior {G1_BREAKOUT_LOOKBACK} "
+                     f"completed days, recomputed nightly — the level is set by history, not by "
+                     f"the move being judged. Need {G1_BREAKOUT_CLOSES} consecutive daily closes "
+                     "above it. Registers early recovery even with the 50W EMA still overhead.")
+        if realized_price:
+            g1_detail += (f" Rolling kill: a completed weekly close below realized price "
+                          f"(${realized_price:,.0f}) = capitulation regime, all gates dead, "
+                          "lower tranche zones live.")
+    else:
+        g1_detail = "Not enough daily history to define the range."
+    g1 = _sig("g1", "Early recovery: range breakout",
+              f"{brk}/{G1_BREAKOUT_CLOSES} daily closes > ${range_high:,.0f}"
+              if range_high else "n/a",
+              "KILLED" if killed else ("CLOSED" if g1_ok else "OPEN"),
+              g1_detail)
 
     # ── Gate 2: demand replaces the squeeze ──
     funding_14d = _funding_ann(funding_rates[-42:]) if funding_rates else None
-    px_14d = (daily[-1] / daily[-15] - 1) * 100 if len(daily) >= 15 else None
+    px_14d = (closed_d[-1] / closed_d[-15] - 1) * 100 if len(closed_d) >= 15 else None
     spot_led = (funding_14d is not None and px_14d is not None
                 and funding_14d < G2_FUNDING_FLAT_MAX and px_14d > -2)
     weeks = _etf_weekly_sums(etf_flows)
@@ -433,62 +636,68 @@ def evaluate_gates(daily, weekly, funding_rates, etf_flows,
               f"through late Sep is the manual third check — no free feed. Funding spiking with "
               f"price flat kills it.")
 
-    # ── Gate 3: the events don't break it ──
-    ev_parts, ev_all_passed, ev_failed, ev_pending = [], True, False, False
-    for dstr, name, floor in G3_EVENTS:
-        d = datetime.strptime(dstr, "%Y-%m-%d").date()
-        if today <= d:
-            ev_parts.append(f"{name} in {(d - today).days}d ({dstr})")
-            ev_pending = True
-            ev_all_passed = False
-        else:
-            days = (today - d).days
-            since = daily[-(days + 1):] if days + 1 <= len(daily) else daily
-            held = min(since) >= floor
-            ev_parts.append(f"{name}: {'held' if held else 'BROKE'} ${floor/1000:.0f}k")
-            if not held:
-                ev_all_passed = False
-                ev_failed = True
-    g3 = _sig("g3", "The events don't break it",
-              " · ".join(ev_parts),
-              "CLOSED" if ev_all_passed else ("OPEN" if ev_failed else "PENDING"),
-              "PCE then the Sep 16 FOMC, absorbed without losing the floor on a close — a hawkish "
-              "print absorbed would be the strongest signal of all. Clarity Act vote is a bonus "
-              "accelerant, not a requirement.")
+    # ── Gate 3: trend confirmation — reclaim the STH cost basis ──
+    # The live short-term-holder cost basis is where the average recent buyer
+    # breaks even: the natural overhead-supply line, recomputed nightly as the
+    # cohort moves (replaces the frozen $84.5k shelf and FOMC-event gate).
+    reclaim = 0
+    if sth:
+        for c in closed_d[-G3_RECLAIM_CLOSES:]:
+            if c > sth:
+                reclaim += 1
+    g3_ok = bool(sth) and reclaim >= G3_RECLAIM_CLOSES
+    g3 = _sig("g3", "Trend confirmation: reclaim STH cost basis",
+              (f"{reclaim}/{G3_RECLAIM_CLOSES} daily closes > ${sth:,.0f} · "
+               f"{consec} wkly close{'s' if consec != 1 else ''} > 50W EMA"
+               + (f" (${ema50w:,.0f})" if ema50w else "")) if sth else "n/a",
+              "CLOSED" if g3_ok else "OPEN",
+              f"Need {G3_RECLAIM_CLOSES} consecutive daily closes above the live short-term-holder "
+              "cost basis — above it, the average recent buyer is whole and overhead supply thins. "
+              "The 50W-EMA count is long-term context (2022's fakeout died at 2 weekly closes); "
+              "it feeds the starter condition, not this gate.")
 
-    # ── Gate 4: time runs out on the bears ──
-    deadline = datetime.strptime(G4_DEADLINE, "%Y-%m-%d").date()
-    days_left = (deadline - today).days
-    on_track = price > G4_HOLD_LINE and closed_w[-1] > G4_HOLD_LINE
-    if days_left > 0:
-        g4_status = "PENDING"
-        g4_val = f"{days_left}d to {G4_DEADLINE}; {'on track' if on_track else 'NOT holding'} ${G4_HOLD_LINE/1000:.0f}k"
+    # ── Gate 4: leverage resets ──
+    # BTC-denominated OI only: USD OI falls with price even when no position
+    # closes, so only BTC terms can say leverage actually left. Washout =
+    # 30d BTC OI falling, or at worst flat while price rises (spot-led).
+    px_30d = (closed_d[-1] / closed_d[-31] - 1) * 100 if len(closed_d) >= 31 else None
+    if oi_30d is None:
+        g4_status, g4_val = "OPEN", "BTC-denominated OI unavailable"
+        g4_note = ("Both OI feeds down — the gate stays OPEN until data returns "
+                   "(upgrades freeze when critical inputs are missing).")
     else:
-        days_since = min(-days_left + 30, len(daily) - 1)
-        held_month = min(daily[-(days_since + 1):]) >= G4_HOLD_LINE
-        g4_status = "CLOSED" if held_month else "OPEN"
-        g4_val = f"deadline passed; {'held' if held_month else 'lost'} ${G4_HOLD_LINE/1000:.0f}k through it"
-    g4 = _sig("g4", "Time runs out on the bears", g4_val, g4_status,
-              "The Q4-flush thesis is a WINDOW (early-mid Oct cluster), not just a target. A flush "
-              "needs momentum to feed on; every week above the 50W EMA subtracts one from the "
-              "bears. Above the line at the deadline = no mechanism left.")
+        g4_ok = oi_30d <= 0 or (oi_30d < G4_OI_RISE_MAX and (px_30d or 0) > 0)
+        g4_status = "CLOSED" if g4_ok else "OPEN"
+        g4_val = (f"OI {oi_30d:+.1f}% /30d (BTC terms, {oi_src})"
+                  + (f" · px {px_30d:+.1f}%" if px_30d is not None else ""))
+        g4_note = (f"Closes when 30d BTC-denominated OI is falling, or flat (<{G4_OI_RISE_MAX:.0f}%) "
+                   "while price rises — leverage not driving the move. OI rising into a falling "
+                   "or flat tape = positioning building against the low, gate stays open.")
+    g4 = _sig("g4", "Leverage resets", g4_val, g4_status, g4_note)
 
     gates = [g1, g2, g3, g4]
     n_closed = sum(1 for g in gates if g["status"] == "CLOSED")
-    killed = any(g["status"] == "KILLED" for g in gates)
-    all_closed = n_closed == 4 and not killed
+    # Upgrades are permitted only when the risk check was evaluated AND clear:
+    # four closed gates with the kill check unevaluated is not a flip.
+    all_closed = n_closed == 4 and kill_evaluated and not killed
     early_warning = (spot_led and (px_14d or 0) > 0 and len(weeks) >= 2
                      and weeks[-1][1] > 0 and weeks[-1][1] >= weeks[-2][1])
-    starter = consec >= 2 and not killed
+    starter = consec >= 2 and kill_evaluated and not killed
 
     if killed:
-        verdict = ("GATES KILLED — the inverse tripped. Lower tranche zones are live again; "
-                   "the bottom checklist above is the map.")
+        verdict = (f"GATES KILLED — the last completed weekly close (${closed_w[-1]:,.0f}) is "
+                   f"below realized price (${realized_price:,.0f}): capitulation regime. Lower "
+                   "tranche zones are live; the bottom checklist above is the map. Gates re-arm "
+                   "automatically on the first weekly close back above realized price.")
     elif all_closed:
         verdict = ("ALL FOUR GATES CLOSED — flip: treat the low as in, deploy at market, "
                    "re-anchor the tranche ladder off the new range. The unfilled zones are sunk cost.")
     else:
         verdict = (f"{n_closed}/4 gates closed."
+                   + ("" if kill_evaluated else
+                      " RISK CHECK NOT EVALUATED — the weekly-close-vs-realized-price kill "
+                      "condition could not be observed this run (feed down or fallback value "
+                      "in use), so upgrade states are withheld until it can be.")
                    + (" EARLY WARNING live: funding flat while price grinds higher on rising ETF "
                       "inflows — squeezes exhaust, spot bids persist; gates are closing early."
                       if early_warning else "")
@@ -526,9 +735,18 @@ def evaluate_gates(daily, weekly, funding_rates, etf_flows,
                 label, expl = "LEVERED CHASE", ("price up on new leverage with funding above "
                                                 "baseline — fragile, liquidation-prone")
             elif funding_14d <= G2_FUNDING_FLAT_MAX:
-                label, expl = "SPOT-LED", ("price up with futures positioning flat and funding "
-                                           "at/below baseline — the move is in spot: the whale "
-                                           "signature")
+                # Futures ruled out as the driver — but calling it SPOT-LED
+                # needs positive spot evidence, not just a futures absence.
+                # The Coinbase premium is the only spot read here; without it,
+                # say so rather than infer.
+                if premium is not None:
+                    label, expl = "SPOT-LED", ("price up with futures positioning flat and "
+                                               "funding at/below baseline — the move is "
+                                               "happening in spot")
+                else:
+                    label, expl = "DRIVER UNKNOWN", ("price up with futures positioning flat, "
+                                                     "but the spot feed is down — futures ruled "
+                                                     "out, spot unconfirmed")
             else:
                 label, expl = "MIXED", "price up but leverage and positioning give no clean read"
         elif px_7d < -3:
@@ -553,20 +771,22 @@ def evaluate_gates(daily, weekly, funding_rates, etf_flows,
     return {
         "gates": gates, "closed": n_closed, "all_closed": all_closed,
         "supporting": supporting, "drivers": drivers,
-        "killed": killed, "early_warning": early_warning, "starter": starter,
+        "killed": killed, "kill_evaluated": kill_evaluated,
+        "early_warning": early_warning, "starter": starter,
         "ema50w": round(ema50w, 0) if ema50w else None,
         "weeks_above_50w": consec,
+        "range_high": round(range_high, 0) if range_high else None,
         "etf_weekly": [{"week": w, "net_usd_m": v} for w, v in weeks[-6:]],
         "funding_14d_ann_pct": funding_14d,
         "verdict": verdict,
-        "params": {"closes_needed": G1_CLOSES_NEEDED, "supply_shelf": G1_SUPPLY_SHELF,
+        "params": {"breakout_lookback_days": G1_BREAKOUT_LOOKBACK,
+                   "breakout_closes": G1_BREAKOUT_CLOSES,
                    "etf_weekly_usd_m": G2_ETF_WEEKLY_USD_M, "etf_weeks": G2_ETF_WEEKS_NEEDED,
-                   "hold_line": G4_HOLD_LINE, "deadline": G4_DEADLINE,
-                   "kill_weekly_close": KILL_WEEKLY_CLOSE},
+                   "reclaim_closes": G3_RECLAIM_CLOSES, "oi_rise_max_pct": G4_OI_RISE_MAX},
     }
 
 
-REALIZED_PRICE_FALLBACK = 52500.0  # Jul-2026 research value, used if CM is down
+REALIZED_PRICE_FALLBACK = 49500.0  # Dec-2026 value, used only if all feeds are down
 
 
 def run_monitor():
@@ -576,7 +796,18 @@ def run_monitor():
         return {"error": "Binance price fetch failed — cannot compute signals"}
     price = daily[-1]
 
-    oc = fetch_onchain_metrics()
+    # Cycle low = lowest daily close since the top, recomputed every run. A
+    # stored low is invalidated the moment price trades below it, so the low
+    # is never a constant (the old hardcoded $57,717 "Jul 1 low" kept being
+    # cited as the bottom after BTC traded through it).
+    days_since_top = (datetime.now(timezone.utc).date()
+                      - datetime.strptime(CYCLE_TOP_DATE, "%Y-%m-%d").date()).days
+    # Completed closes only (the last kline is the forming day); an intraday
+    # trade below the stated low is flagged STALE by the frontend guard.
+    closes_done = daily[:-1] if len(daily) > 1 else daily
+    cycle_low = min(closes_done[-min(max(days_since_top, 1), len(closes_done)):])
+
+    oc = fetch_onchain_metrics(price)
     if oc:
         mvrv, nupl = oc.get("mvrv"), oc.get("nupl")
         rp_live = oc.get("realized_price") is not None
@@ -627,13 +858,23 @@ def run_monitor():
     # the distance from here — the history is the anchor, not the whole note.
     signals = []
     to_rp = (realized_price / price - 1) * 100
-    signals.append(_sig("mvrv", "MVRV < 1 (price tags realized price)",
-                        f"{mvrv:.2f}" if mvrv is not None else "n/a (feed down)",
+    # MVRV < 1 and NUPL < 0 are the SAME condition seen through two lenses:
+    # NUPL = 1 - 1/MVRV, so both cross exactly when price crosses realized
+    # price. Counting them separately (the pre-2026-12-30 behavior) gave the
+    # cost-basis break two of the checklist's votes and once single-handedly
+    # pushed the count over the watchlist's deployment threshold. One scored
+    # signal, both values displayed.
+    signals.append(_sig("mvrv", "Price < realized price (MVRV < 1 / NUPL < 0)",
+                        f"MVRV {mvrv:.2f} · NUPL {nupl:.2f}"
+                        if mvrv is not None and nupl is not None else "n/a (feed down)",
                         "NA" if mvrv is None else
                         ("FIRED" if mvrv < 1 else ("CLOSE" if mvrv < 1.1 else "NOT_FIRED")),
-                        f"Fires at price ≤ realized ${realized_price:,.0f} ({to_rp:+.1f}% from here)"
-                        + ("" if rp_live else " (static research value)")
-                        + " — fired at every 2015/2018/2022 low"))
+                        f"One condition, two lenses (NUPL = 1 − 1/MVRV): both cross when price "
+                        f"tags realized ${realized_price:,.0f} ({to_rp:+.1f}% from here), so it is "
+                        "scored once"
+                        + ("" if rp_live else " (static fallback value)")
+                        + ". Fired at every 2015/2018/2022 low; those lows printed "
+                        "MVRV ~0.85 / NUPL −0.20 to −0.25, deeper than a bare cross"))
     wma_gap = (price / wma200 - 1) * 100 if wma200 else None
     signals.append(_sig("wma200", "200-week MA touch",
                         f"${wma200:,.0f}" if wma200 else "n/a",
@@ -642,12 +883,6 @@ def run_monitor():
                         (f"Price {wma_gap:+.1f}% vs the line; fires within +2% of it. "
                          if wma_gap is not None else "")
                         + "Every prior bear bottomed at/below it (2022 pierced -25%)"))
-    signals.append(_sig("nupl", "NUPL < 0 (aggregate capitulation)",
-                        f"{nupl:.2f}" if nupl is not None else "n/a (feed down)",
-                        "NA" if nupl is None else
-                        ("FIRED" if nupl < 0 else ("CLOSE" if nupl < 0.1 else "NOT_FIRED")),
-                        f"Hits 0 when price tags realized ${realized_price:,.0f} ({to_rp:+.1f}% from "
-                        "here); prior lows printed -0.20 to -0.25"))
     signals.append(_sig("puell", "Puell Multiple < 0.5",
                         f"{puell:.2f}" if puell else "n/a",
                         "NA" if puell is None else
@@ -710,22 +945,24 @@ def run_monitor():
     behavioral = {"ribbons", "fng", "funding", "wma200"}
     beh_fired = sum(1 for s in scored if s["key"] in behavioral and s["status"] == "FIRED")
     val_fired = sum(1 for s in scored if s["key"] not in behavioral and s["status"] == "FIRED")
-    verdict = (f"{fired}/{len(scored)} signals fired — "
+    verdict = (f"{fired}/{len(scored)} distinct signals fired — "
                f"behavioral {beh_fired} fired, valuation {val_fired} fired. "
                + ("INSIDE the Oct 4 - Nov 20 template window: valuation signals firing now = maximum-deployment zone."
                   if in_window else
-                  f"Template window closed {WINDOW_END} ({(today - we).days} days ago) with "
-                  f"{val_fired} valuation signal{'' if val_fired == 1 else 's'} fired — the timing template "
-                  "missed; price is the referee now. Reclaim of the "
-                  f"${sth / 1000:.0f}k STH cost-basis line favors 'bottom already in'; a close below realized "
-                  "price keeps the capitulation path live."
+                  f"Template window closed {WINDOW_END} ({(today - we).days} days ago) and is "
+                  "archived — today's readings say nothing about what fired inside it; price is "
+                  "the referee now. Reclaiming the live STH cost basis "
+                  f"(${sth:,.0f}) confirms the trend (Gate 3); a weekly close below realized "
+                  "price keeps the capitulation path live, and any prior low is invalidated the "
+                  "moment price trades below it."
                   if today > we else
                   f"Template window opens {WINDOW_START} ({(ws - today).days} days). "
-                  f"Reclaim of the ${sth / 1000:.0f}k STH cost-basis line before then favors "
-                  "'bottom already in'; a close below realized price favors the Q4 capitulation path."))
+                  f"Reclaim of the ${sth:,.0f} STH cost-basis line before then favors "
+                  "'bottom already in'; a close below realized price favors the capitulation path."))
 
     result = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "rules_version": 2,
         "price": round(price, 0),
         "referee": {
             "reclaim_line": round(sth, 0),
@@ -734,7 +971,7 @@ def run_monitor():
             "capitulation_line": round(realized_price, 0),
             "capitulation_distance_pct": round(100 * (price - realized_price) / price, 1),
             "lth_floor": LTH_REALIZED_PRICE,
-            "cycle_low": CYCLE_LOW,
+            "cycle_low": round(cycle_low, 0),
             "cycle_top": CYCLE_TOP,
             "drawdown_pct": round(100 * (price - CYCLE_TOP) / CYCLE_TOP, 1),
         },
@@ -757,14 +994,21 @@ def run_monitor():
             "funding_30d_ann_pct": funding,
             "fear_greed": fng,
             "etf_last5": etf5,
+            # Is etf_last5 the five latest completed, PUBLISHED US sessions?
+            # Consumers must freeze flow-based upgrades unless this is "ok"
+            # (and re-validate the dates themselves — defense in depth).
+            "etf_window": validate_etf_sessions(
+                etf5, datetime.now(timezone.utc).date()),
         },
         "signals": signals,
         "fired": fired,
         "scored": len(scored),
         "verdict": verdict,
         "gates": evaluate_gates(daily, weekly, funding_rates, etf,
-                                *fetch_open_interest_7d(daily),
-                                premium=fetch_coinbase_premium()),
+                                oi=fetch_open_interest(daily),
+                                premium=fetch_coinbase_premium(),
+                                sth=sth, realized_price=realized_price,
+                                realized_price_live=rp_live),
     }
 
     try:
@@ -791,8 +1035,8 @@ if __name__ == "__main__":
         sys.exit(1)
     ref = res["referee"]
     print(f"\nBTC ${res['price']:,.0f}  ({ref['drawdown_pct']}% from top; cycle low ${ref['cycle_low']:,.0f})")
-    print(f"Referee lines: reclaim ${ref['reclaim_line']:,.0f} (+{ref['reclaim_distance_pct']}%) | "
-          f"capitulation ${ref['capitulation_line']:,.0f} (-{ref['capitulation_distance_pct']}%) | "
+    print(f"Referee lines: reclaim ${ref['reclaim_line']:,.0f} ({ref['reclaim_distance_pct']:+}%) | "
+          f"capitulation ${ref['capitulation_line']:,.0f} ({ref['capitulation_distance_pct']:+}% cushion) | "
           f"LTH floor ${ref['lth_floor']:,.0f}")
     w = res["window"]
     print(f"Template window: {w['start']} → {w['end']}"
