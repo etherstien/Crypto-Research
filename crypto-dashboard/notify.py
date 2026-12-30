@@ -49,10 +49,37 @@ def _normalize_topic(raw):
     return t
 
 
+# HTTP header values travel as latin-1 (requests refuses anything wider), so
+# a title like "ACCUMULATE → DISTRIBUTE" would kill the whole send. Map the
+# unicode we actually emit to ASCII and strip whatever else can't encode.
+_HEADER_CHAR_MAP = {
+    "\u2192": "->",   # →
+    "\u2190": "<-",   # ←
+    "\u2014": "-",    # —
+    "\u2013": "-",    # –
+    "\u00b7": "-",    # ·
+    "\u2026": "...",  # …
+    "\u2018": "'", "\u2019": "'",   # ‘ ’
+    "\u201c": '"', "\u201d": '"',   # “ ”
+}
+
+
+def _header_safe(value):
+    for ch, repl in _HEADER_CHAR_MAP.items():
+        value = value.replace(ch, repl)
+    try:
+        value.encode("latin-1")
+        return value
+    except UnicodeEncodeError:
+        return value.encode("latin-1", "replace").decode("latin-1")
+
+
 def _push(topic, title, message, priority="default", tags=""):
     try:
         r = requests.post(f"https://ntfy.sh/{topic}", data=message.encode("utf-8"),
-                          headers={"Title": title, "Priority": priority, "Tags": tags},
+                          headers={"Title": _header_safe(title),
+                                   "Priority": _header_safe(priority),
+                                   "Tags": _header_safe(tags)},
                           timeout=15)
         if r.status_code == 200:
             print(f"ntfy sent (HTTP 200): {title}")

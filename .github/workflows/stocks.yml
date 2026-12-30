@@ -57,5 +57,16 @@ jobs:
           git config user.email "actions@users.noreply.github.com"
           git add web/stocks.json
           git diff --staged --quiet && echo "No change" || git commit -m "Stock quotes refresh"
-          git pull --rebase origin main
-          git push
+          # Same conflict-tolerant push as cycle.yml / screener.yml: the
+          # nightly scan also commits web/stocks.json, so a concurrent run
+          # can conflict here too; this run's freshly fetched quotes win.
+          for i in 1 2 3; do
+            if ! git pull --rebase origin main; then
+              git diff --name-only --diff-filter=U -z | xargs -0 -r git checkout --theirs --
+              git diff --name-only --diff-filter=U -z | xargs -0 -r git add --
+              GIT_EDITOR=true git rebase --continue || git rebase --skip
+            fi
+            git push && break
+            [ "$i" = 3 ] && exit 1
+            sleep 10
+          done

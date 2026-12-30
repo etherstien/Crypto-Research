@@ -116,5 +116,20 @@ jobs:
           [ -f web/rotation.json ] && git add web/rotation.json
           [ -f web/bluechip/scan.json ] && git add web/bluechip/scan.json
           git diff --cached --quiet && echo "No changes" || git commit -m "Nightly screener scan"
-          git pull --rebase origin main
-          git push
+          # Sync with anything that landed on main meanwhile, then push. If a
+          # concurrent run committed the same data files (e.g. the 6-hourly
+          # cycle refresh firing during this long scan), the rebase stops on
+          # a content conflict; this run's freshly generated copies are newer
+          # and self-consistent, so they win (during a rebase, the replayed
+          # local commit is "--theirs"). Retried in case another push lands
+          # between our rebase and push.
+          for i in 1 2 3; do
+            if ! git pull --rebase origin main; then
+              git diff --name-only --diff-filter=U -z | xargs -0 -r git checkout --theirs --
+              git diff --name-only --diff-filter=U -z | xargs -0 -r git add --
+              GIT_EDITOR=true git rebase --continue || git rebase --skip
+            fi
+            git push && break
+            [ "$i" = 3 ] && exit 1
+            sleep 10
+          done
