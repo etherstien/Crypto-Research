@@ -59,11 +59,12 @@ jobs:
           git diff --staged --quiet && echo "No change" || git commit -m "Stock quotes refresh"
           # Same conflict-tolerant push as cycle.yml / screener.yml: the
           # nightly scan also commits web/stocks.json, so a concurrent run
-          # can conflict here too; this run's freshly fetched quotes win.
+          # can conflict here too. resolve_data_conflict.py keeps the newer
+          # payload by its own timestamp and touches only approved data
+          # files; anything else aborts the rebase and fails the step.
           for i in 1 2 3; do
             if ! git pull --rebase origin main; then
-              git diff --name-only --diff-filter=U -z | xargs -0 -r git checkout --theirs --
-              git diff --name-only --diff-filter=U -z | xargs -0 -r git add --
+              python crypto-dashboard/resolve_data_conflict.py || { git rebase --abort; exit 1; }
               GIT_EDITOR=true git rebase --continue || git rebase --skip
             fi
             git push && break

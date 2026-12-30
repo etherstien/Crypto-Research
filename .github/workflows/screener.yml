@@ -119,14 +119,15 @@ jobs:
           # Sync with anything that landed on main meanwhile, then push. If a
           # concurrent run committed the same data files (e.g. the 6-hourly
           # cycle refresh firing during this long scan), the rebase stops on
-          # a content conflict; this run's freshly generated copies are newer
-          # and self-consistent, so they win (during a rebase, the replayed
-          # local commit is "--theirs"). Retried in case another push lands
-          # between our rebase and push.
+          # a content conflict; resolve_data_conflict.py keeps whichever
+          # side's payload timestamp is newer (so an older scan never
+          # overwrites newer data), resolves snapshot pairs together, and
+          # only ever touches the approved generated data files — anything
+          # else aborts the rebase and fails the step. Push retried in case
+          # another push lands in between.
           for i in 1 2 3; do
             if ! git pull --rebase origin main; then
-              git diff --name-only --diff-filter=U -z | xargs -0 -r git checkout --theirs --
-              git diff --name-only --diff-filter=U -z | xargs -0 -r git add --
+              python crypto-dashboard/resolve_data_conflict.py || { git rebase --abort; exit 1; }
               GIT_EDITOR=true git rebase --continue || git rebase --skip
             fi
             git push && break
