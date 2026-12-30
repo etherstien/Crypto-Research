@@ -112,8 +112,14 @@ EXCLUDED_CATEGORIES = [
     "algorithmic-stablecoins",
 ]
 
-# Commodity/asset wrappers that sometimes escape category tagging
-EXCLUDED_SYMBOLS = {"paxg", "xaut", "kau", "kag"}
+# Commodity/asset wrappers that sometimes escape category tagging, plus
+# equity-linked notes and index trackers found ranking in live scans
+# (2026-12-30: PREOPAI — "OpenAI (Republic Pre-IPO)", an equity-linked payout
+# note — was #6, and MAG7XON — "Ondo Magnificent 7 and Crypto Index" — was
+# #8; both got narrative credit for tracking equities): they trade on their
+# underlying's dynamics, cannot 10x on token dynamics, and don't belong in an
+# altcoin screen for the same reason tokenized stocks are excluded.
+EXCLUDED_SYMBOLS = {"paxg", "xaut", "kau", "kag", "preopai", "mag7xon"}
 
 # 30d moves beyond this (vs BTC, in %) are treated as listing/repricing data
 # artifacts and excluded; survivors are clamped so one outlier can't own the
@@ -135,7 +141,8 @@ STABLE_SYMBOLS = {
     "qcad", "tryb", "mxnt", "audd", "nzds",
 }
 WRAPPED_HINTS = ("wrapped", "staked", "bridged", "restaked", "peg", "binance-peg",
-                 "xstock", "tokenized")
+                 "xstock", "tokenized", "pre-ipo", "pre ipo", " index", "-index",
+                 " etf")
 
 
 def _cg_headers():
@@ -396,20 +403,35 @@ def run_scan():
     btc_200d = btc.get("price_change_percentage_200d_in_currency") or 0
 
     # ── Regime gauge ──────────────────────────────────────────────────────
+    # Two dimensions, because relative strength alone is ambiguous: with BTC
+    # down 19% over 30d, 72% of alts "beating BTC" were still losing money —
+    # falling slower is relative resilience, not rotation. A ROTATE or
+    # DISTRIBUTE call therefore also requires absolute participation: enough
+    # of the top 100 actually positive in USD.
     top100 = [c for c in markets[:110] if not _is_excluded_asset(c) and c["id"] != "bitcoin"][:100]
     beat_btc = [
         c for c in top100
         if (c.get("price_change_percentage_30d_in_currency") or -999) > btc_30d
     ]
     alt_pct = round(100 * len(beat_btc) / max(len(top100), 1), 1)
+    chgs30 = sorted(c.get("price_change_percentage_30d_in_currency") or 0 for c in top100)
+    pos_pct = round(100 * sum(1 for v in chgs30 if v > 0) / max(len(chgs30), 1), 1)
+    median_30d = round(chgs30[len(chgs30) // 2], 1) if chgs30 else None
     btc_dominance = round((glob.get("market_cap_percentage") or {}).get("btc", 0), 2)
 
-    if alt_pct >= 75:
-        regime, regime_note = "DISTRIBUTE", "Altseason proxy >75 — historically the euphoria window lasts weeks, not months. Take profits into strength."
+    if alt_pct >= 75 and pos_pct >= 60:
+        regime, regime_note = "DISTRIBUTE", ("Altseason proxy >75 with broad USD gains — historically "
+                                             "the euphoria window lasts weeks, not months. Take profits into strength.")
+    elif alt_pct >= 50 and pos_pct >= 40:
+        regime, regime_note = "ROTATE", ("Alts broadly beating BTC AND participating in USD terms — "
+                                         "rotation underway. Add only names passing the screen; tighten stops on laggards.")
     elif alt_pct >= 50:
-        regime, regime_note = "ROTATE", "Alts broadly beating BTC — rotation underway. Add only names passing the screen; tighten stops on laggards."
+        regime, regime_note = "ACCUMULATE", (f"Relative resilience, not rotation: {alt_pct:.0f}% of alts beat BTC over "
+                                             f"30d but only {pos_pct:.0f}% are positive in USD (median {median_30d:+.1f}%) — "
+                                             "alts are falling slower, not being bought. Treat as a bear regime.")
     else:
-        regime, regime_note = "ACCUMULATE", "BTC-dominant / bear regime — build tranche positions in screened names; broad altseason historically needs BTC.D under ~52-54%."
+        regime, regime_note = "ACCUMULATE", ("BTC-dominant / bear regime — build tranche positions in screened "
+                                             "names; broad altseason historically needs BTC.D under ~52-54%.")
 
     # Float ratio on the most conservative supply basis. CoinGecko computes
     # FDV from total_supply, which for continuous-emission tokens (Bittensor
@@ -487,6 +509,12 @@ def run_scan():
         on_binance = sym_lower in binance_listed
         exch, tv_symbol = listings.get(sym_lower, (None, None))
         has_rev = rev_yields[i] is not None
+        # No CEX listing AND no revenue coverage: every number comes from
+        # CoinGecko reading thin on-chain liquidity. These rank in their own
+        # "speculative discovery" list, not against evidenced names, and the
+        # listing-headroom factor only credits names already listed SOMEWHERE
+        # (not-yet-on-Binance is a catalyst; not-on-any-CEX is untradeable).
+        data_thin = exch is None and not has_rev
 
         score = (
             20 * (p_float[i] if float_ratios[i] is not None else 0.5)  # unknown FDV = neutral
@@ -494,11 +522,12 @@ def run_scan():
             + 15 * p_mom[i]
             + 10 * p_rs[i]
             + 15 * (1.0 if narr else 0.0)
-            + 10 * (1.0 if not on_binance else 0.0)
+            + 10 * (1.0 if (exch and not on_binance) else 0.0)
             + 10 * p_vol[i]
         )
 
         rows.append({
+            "data_thin": data_thin,
             "id": c["id"],
             "symbol": (c.get("symbol") or "").upper(),
             "name": c.get("name"),
@@ -519,6 +548,10 @@ def run_scan():
         })
 
     rows.sort(key=lambda r: r["score"], reverse=True)
+    # DATA-THIN names rank in their own speculative-discovery list rather
+    # than against names with real listings/revenue evidence.
+    main_rows = [r for r in rows if not r.get("data_thin")]
+    thin_rows = [r for r in rows if r.get("data_thin")]
 
     result = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -530,10 +563,13 @@ def run_scan():
             "note": regime_note,
             "btc_dominance": btc_dominance,
             "altseason_proxy_pct": alt_pct,
+            "pct_positive_30d": pos_pct,
+            "median_30d_pct": median_30d,
             "fear_greed": fng,
             "btc_30d_pct": round(btc_30d, 1),
         },
-        "rows": rows[:100],
+        "rows": main_rows[:100],
+        "discovery": thin_rows[:25],
     }
 
     try:

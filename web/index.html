@@ -148,16 +148,20 @@
       <br><strong>Rank</strong> = conviction (what to own): gold #1-15 with scores = Damian's re-ranking of the TDR sheet
       (hover a rank for the reasoning + TDR's own rank); grey #16-30* = Claude's fill-in top 15 for names off the sheet.
       Everything below #30 is deliberately unranked. Rank answers "what"; the Deploy tier answers "when".
-      <br><strong>Deploy tiers</strong> (crypto only — stocks are ranked on the BlueChip page):
-      <span class="pos">BUY</span> = deep discount (&ge;50% off ATH), basing, <em>and</em> the market-level
-      check agrees: the cycle monitor sees a plausible bottom (&ge;4/9 signals or the window open)
-      <em>or</em> all four Upside Gates have closed (the low-is-in confirmation);
-      <span style="color:var(--amber)">&#9684; LADDER ONLY</span> = same deep-discount-and-basing setup,
-      but the cycle monitor says it's early — the discount is asset-level evidence, a bottom is a
-      market-level claim, and every name here shares that one factor. First tranche at ladder zones only;
-      <span style="color:var(--amber)">KNIFE</span> = deep discount but still falling hard — wait for it to stop;
+      <br><strong>Deploy tiers</strong> (crypto only — stocks are ranked on the BlueChip page).
+      A deep discount (&ge;50% off ATH) only <em>qualifies</em> a name — value and timing are separate questions,
+      and no discount or calendar window can activate BUY by itself.
+      <span class="pos">BUY</span> = deep discount + <em>stabilized</em> (7d &gt; &minus;3%, 30d &ge; &minus;15%,
+      positive 14d RS vs BTC) + <em>market demand evidence</em> (the rolling range-breakout gate closed with
+      positive 5-session ETF flows, or all four gates closed);
+      <span style="color:var(--amber)">&#9684; LADDER ONLY</span> = deep + stabilized but no market demand
+      evidence yet — first tranche at ladder zones only (the ladder stays a planning aid);
+      <span style="color:var(--amber)">&#9660; FALLING</span> = deep discount, still being sold — hover for
+      which stabilization conditions failed; a new low resets the clock;
+      <span style="color:var(--amber)">KNIFE</span> = falling hard (30d &lt; &minus;30% or 7d &lt; &minus;12%) — wait for it to stop;
       EXTENDED = up &gt;25% in 30d, chasing territory;
       NOT YET = discount too shallow to pay bear-market prices for.
+      Upgrades freeze when critical inputs are missing. Thresholds are starting rules pending backtest.
       Heuristic ranking, not financial advice — entries still belong at your Pine ladder zones.</div>
   </div>
 
@@ -185,11 +189,33 @@
       &Delta; = rank change vs previous scan. Rebuilt nightly from CoinGecko, DeFiLlama, and exchange public data.
       Float is computed against <em>max supply</em> when declared — continuous-emission tokens (e.g. Bittensor
       subnets) otherwise read as perfect 1.0 floats off CoinGecko's total-supply FDV.
-      <span class="mut" style="border:1px solid #30363d; border-radius:4px; padding:0 4px; font-size:.8em">DATA-THIN</span>
-      = no CEX listing and no revenue coverage — numbers come from thin on-chain liquidity; lower confidence, no TradingView feed.
+      Names with no CEX listing <em>and</em> no revenue coverage rank in the separate
+      speculative-discovery list below, not here, and the listing-headroom factor only credits
+      names already listed somewhere (not-yet-on-Binance is a catalyst; not-on-any-CEX is untradeable).
+      Equity-linked notes, pre-IPO trackers and index tokens are excluded with tokenized stocks.
       <br><strong>Not financial advice.</strong> Base rate: ~10&ndash;15% of alts make a new ATH in the next cycle —
       this list is a research queue, not a buy list.
     </div>
+  </div>
+
+  <div class="card" id="disc-card" style="display:none; margin-top:1rem">
+    <div style="padding:.8rem 1rem; border-bottom:1px solid var(--border)">
+      <strong style="font-size:1rem">Speculative discovery — DATA-THIN</strong>
+      <span class="mut" id="disc-meta" style="margin-left:.6rem; font-size:.8rem"></span>
+    </div>
+    <div class="tablewrap">
+      <table>
+        <thead><tr>
+          <th class="r">#</th><th>Asset</th><th class="r">Score</th>
+          <th class="r">MCap</th><th class="r">Float</th>
+          <th class="r">30d vs BTC</th><th class="r">ATH DD</th><th>Narratives</th>
+        </tr></thead>
+        <tbody id="disc-rows"></tbody>
+      </table>
+    </div>
+    <div class="foot">No centralized-exchange listing and no DeFiLlama revenue coverage — price, volume and
+      momentum come from CoinGecko reading thin on-chain liquidity. These names rank only against each other,
+      never against evidenced names, cannot be laddered on TradingView, and are research prompts at most.</div>
   </div>
 
 </div>
@@ -214,12 +240,12 @@ async function renderCycle() {
     `BTC $${Number(c.price).toLocaleString()} · ${ref.drawdown_pct}% from top · updated ${c.generated_at ? new Date(c.generated_at).toUTCString() : "—"}`;
   document.getElementById("cycle-referee").innerHTML =
     `Referee lines: <span class="pos">reclaim $${Number(ref.reclaim_line).toLocaleString()}</span> ` +
-    `<span class="mut">(+${ref.reclaim_distance_pct}% away — weekly close above + ETF inflows = bottom was $${Number(ref.cycle_low).toLocaleString()})</span> · ` +
+    `<span class="mut">(+${ref.reclaim_distance_pct}% away — live STH cost basis; closes above confirm the trend. Cycle low so far $${Number(ref.cycle_low).toLocaleString()}, recomputed nightly — a low is invalidated the moment price trades below it)</span> · ` +
     `<span class="neg">capitulation $${Number(ref.capitulation_line).toLocaleString()}</span> ` +
-    `<span class="mut">(-${ref.capitulation_distance_pct}% away — close below = Q4 path, $45-55k zone live; LTH floor $${Number(ref.lth_floor).toLocaleString()})</span><br>` +
+    `<span class="mut">(-${ref.capitulation_distance_pct}% away — weekly close below = capitulation regime; LTH floor $${Number(ref.lth_floor).toLocaleString()})</span><br>` +
     `Template window <strong>${w.start} → ${w.end}</strong> ` +
     (w.in_window ? '<span class="neg">[IN WINDOW NOW]</span>'
-     : w.days_to_end < 0 ? `<span style="color:var(--amber)">[CLOSED ${-w.days_to_end} day${w.days_to_end === -1 ? "" : "s"} ago — no valuation signal fired inside it]</span>`
+     : w.days_to_end < 0 ? `<span style="color:var(--amber)">[CLOSED ${-w.days_to_end} day${w.days_to_end === -1 ? "" : "s"} ago — archived; current readings say nothing about what fired inside it]</span>`
      : `<span class="mut">(opens in ${w.days_to_start} days)</span>`);
   document.getElementById("cycle-verdict").textContent = c.verdict || "";
   const chip = s => s === "FIRED" ? '<span class="pos">&#9679; FIRED</span>'
@@ -253,7 +279,7 @@ async function renderCycle() {
       drEl.innerHTML = `Who's driving this move: <strong style="color:${col}">${dr.label}</strong>` +
         ` <span class="mut" style="font-size:.85em">7d price ${f(dr.px_7d)} · futures OI ${f(dr.oi_7d)}` +
         ` (${dr.oi_source}) · funding ${f(dr.funding_14d_ann_pct)} ann · Coinbase premium ${f(dr.coinbase_premium_pct)}` +
-        ` — ${dr.detail}. OTC whale accumulation is invisible to all exchange data.</span>`;
+        ` — ${dr.detail}. OTC accumulation is invisible to all exchange data, so no buyer identity is inferred.</span>`;
     }
     const schip = s => s === "POSITIVE"
       ? '<span class="pos" style="border:1px solid currentColor; border-radius:4px; padding:0 5px; font-size:.85em">&#9650; positive</span>'
@@ -304,50 +330,70 @@ async function renderWatchlist() {
   let cgData = {};
   try {
     const resp = await fetch("https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&per_page=250&ids=" +
-      encodeURIComponent(ids.join(",")) + "&price_change_percentage=24h,7d,30d");
+      encodeURIComponent(ids.join(",")) + "&price_change_percentage=24h,7d,14d,30d");
     if (resp.ok) (await resp.json()).forEach(c => { cgData[c.id] = c; });
   } catch {}
 
-  // Cycle gate: deep-discount-and-basing is an ASSET-level read; whether a
-  // bear-market bottom is plausibly in is a MARKET-level one, and every alt
-  // on this list shares that single factor. The BTC cycle monitor already
-  // scores it nightly (cycle.json), so BUY requires its agreement: >=4/9
-  // bottom signals fired OR the bottoming window open. Until then the same
-  // setup renders as LADDER ONLY. Fails open if cycle.json is unavailable.
+  // Value vs timing (2026-12-30 revision). A deep discount (>=50% off ATH)
+  // only QUALIFIES a name for review — it can never activate BUY by itself,
+  // and neither can any calendar window. BUY needs, on top of the discount:
+  //   1. Asset stabilization: no fresh breakdown (7d > -3%), 30d within -15%
+  //      (a -28% month is not "basing"), and positive 14d RS vs BTC (alts).
+  //   2. Market demand evidence from cycle.json: the rolling range-breakout
+  //      gate (g1) CLOSED, and the last 5 ETF sessions net positive.
+  // Deep + stabilized without demand evidence = LADDER ONLY (the planning
+  // aid); deep but still being sold = FALLING. Upgrades FREEZE when critical
+  // inputs are missing — no cycle.json means nothing upgrades past LADDER.
   const cyc = await loadJson("cycle.json");
-  const cycFired = cyc?.fired ?? null, cycScored = cyc?.scored ?? 9;
-  const cycInWindow = cyc?.window?.in_window === true;
-  // Two ways in: the bottom checklist confirms capitulation (>=4/9 or the
-  // template window), OR the four upside gates all close (the low is in and
-  // running — the V-recovery path the checklist can never see).
+  const cycFired = cyc?.fired ?? null, cycScored = cyc?.scored ?? 8;
   const gatesAllClosed = cyc?.gates?.all_closed === true;
   const gatesClosed = cyc?.gates?.closed ?? 0;
-  const cycleEarly = cycFired != null && cycFired < 4 && !cycInWindow && !gatesAllClosed;
+  const gatesKilled = cyc?.gates?.killed === true;
+  const g1Closed = (cyc?.gates?.gates || []).some(g => g.key === "g1" && g.status === "CLOSED");
+  const etf5 = (cyc?.metrics?.etf_last5 || []).reduce((a, f) => a + (f.net_usd_m || 0), 0);
+  const etf5Known = (cyc?.metrics?.etf_last5 || []).length > 0;
+  const demandEvidence = cyc != null && !gatesKilled &&
+    (gatesAllClosed || (g1Closed && etf5Known && etf5 > 0));
+  const btcCg = cgData["bitcoin"] || null;
+  const btc14 = btcCg?.price_change_percentage_14d_in_currency ?? null;
 
-  // Deploy tier: is NOW a sane time to start tranches, per the zone-buying
-  // thesis? Deep discount + basing = BUY (cycle permitting); deep but
-  // free-falling = KNIFE; pumped 30d = EXTENDED (chasing); shallow
-  // discount = NOT YET.
   function deployScore(c) {
     const dd = c.ath_change_percentage;                              // negative
     const c30 = c.price_change_percentage_30d_in_currency;
     const c7 = c.price_change_percentage_7d_in_currency;
+    const c14 = c.price_change_percentage_14d_in_currency;
     if (dd == null || c30 == null) return null;
+    const isBtc = c.id === "bitcoin";
+    const rs14 = (!isBtc && c14 != null && btc14 != null) ? c14 - btc14 : null;
+    const fails = [];
+    if (!(c7 != null && c7 > -3)) fails.push(`7d ${c7 == null ? "n/a" : c7.toFixed(1) + "%"} (need > -3%)`);
+    if (!(c30 >= -15)) fails.push(`30d ${c30.toFixed(1)}% (need >= -15%)`);
+    if (!isBtc && !(rs14 != null && rs14 > 0)) fails.push(`14d RS vs BTC ${rs14 == null ? "n/a" : rs14.toFixed(1) + "%"} (need > 0)`);
+    const stabilized = fails.length === 0;
     let tier;
     if (c30 > 25) tier = "EXTENDED";
     else if (c30 < -30 || (c7 != null && c7 < -12)) tier = "KNIFE";
-    else if (dd <= -50 && c30 <= 10) tier = cycleEarly ? "LADDER" : "BUY";
+    else if (dd <= -50) tier = !stabilized ? "FALLING" : (demandEvidence ? "BUY" : "LADDER");
     else tier = "NOT YET";
-    const base = {BUY: 300, LADDER: 250, KNIFE: 200, "NOT YET": 100, EXTENDED: 0}[tier];
+    const base = {BUY: 300, LADDER: 250, FALLING: 215, KNIFE: 200, "NOT YET": 100, EXTENDED: 0}[tier];
     let s = base + Math.min(-dd, 95);                                // discount depth
     s += (c30 <= 10 ? 15 : -Math.min(c30, 40));                      // basing bonus / pump penalty
     if (c7 != null && c7 > -3) s += 10;                              // week is stabilizing
     if (c30 < -30) s -= 25;                                          // free-fall penalty
-    return {tier, score: s, dd, c30};
+    return {tier, score: s, dd, c30, fails};
   }
-  const tierChip = t =>
-    t === "BUY" ? '<span class="pos" style="font-weight:600">&#9679; BUY</span>'
-    : t === "LADDER" ? `<span style="color:var(--amber); font-weight:600" title="Deep discount and basing — would be BUY — but the market-level bottom is unconfirmed both ways: only ${cycFired}/${cycScored} bottom signals fired (window not open) and ${gatesClosed}/4 upside gates closed. First tranche at Pine ladder zones only.">&#9684; LADDER ONLY</span>`
+  const mktTip = demandEvidence
+    ? "Market demand evidence present: range-breakout gate closed with positive 5-session ETF flows."
+    : (cyc == null
+       ? "cycle.json unavailable — upgrades frozen (missing critical input)."
+       : `No market demand evidence yet: range-breakout gate ${g1Closed ? "closed" : "not closed"}, ` +
+         `5-session ETF flows ${etf5Known ? (etf5 >= 0 ? "+" : "") + etf5.toFixed(0) + "M" : "n/a"}` +
+         `${gatesKilled ? "; gates KILLED (weekly close below realized price)" : ""}. ` +
+         `Context: ${cycFired}/${cycScored} bottom signals, ${gatesClosed}/4 gates.`);
+  const tierChip = (t, fails) =>
+    t === "BUY" ? `<span class="pos" style="font-weight:600" title="${mktTip}">&#9679; BUY</span>`
+    : t === "LADDER" ? `<span style="color:var(--amber); font-weight:600" title="Deep discount and stabilized — but no market-level demand evidence, so first tranche at Pine ladder zones only. ${mktTip}">&#9684; LADDER ONLY</span>`
+    : t === "FALLING" ? `<span style="color:var(--amber)" title="Deep discount but NOT stabilized — still being sold. Failed: ${(fails || []).join("; ")}. A new low resets the clock.">&#9660; FALLING</span>`
     : t === "KNIFE" ? '<span style="color:var(--amber); font-weight:600">&#9679; KNIFE</span>'
     : t === "EXTENDED" ? '<span style="color:#a371f7">&#9675; EXTENDED</span>'
     : '<span class="mut">&#9675; NOT YET</span>';
@@ -421,7 +467,7 @@ async function renderWatchlist() {
           <td class="r">${pct(e.chg, 2)}</td>
           <td class="r">${pct(d?.c30, 1)}</td>
           <td class="r">${d ? `<span class="mut">${d.dd.toFixed(0)}%</span>` : '<span class="mut">—</span>'}</td>
-          <td>${d ? tierChip(d.tier) : '<span class="mut">—</span>'}</td>
+          <td>${d ? tierChip(d.tier, d.fails) : '<span class="mut">—</span>'}</td>
           <td class="r">${r.tdr_pct != null ? `<span class="pos" title="TDR Pro average entry ${esc(r.tdr_entry)}">${r.tdr_pct.toFixed(2)}%</span>` : '<span class="mut">—</span>'}</td>
         </tr>`);
       });
@@ -473,8 +519,10 @@ renderWatchlist();
   document.getElementById("regime-label").textContent = "REGIME: " + (reg.label || "—");
   const fg = reg.fear_greed || {};
   document.getElementById("regime-stats").textContent =
-    `BTC dominance ${reg.btc_dominance ?? "—"}% · altseason proxy ${reg.altseason_proxy_pct ?? "—"}% · ` +
-    `Fear & Greed ${fg.value ?? "—"} (${fg.label ?? "—"}) · BTC 30d ${reg.btc_30d_pct ?? "—"}%`;
+    `BTC dominance ${reg.btc_dominance ?? "—"}% · altseason proxy ${reg.altseason_proxy_pct ?? "—"}% beat BTC 30d` +
+    (reg.pct_positive_30d != null ? ` · ${reg.pct_positive_30d}% positive in USD` : "") +
+    (reg.median_30d_pct != null ? ` (median ${reg.median_30d_pct >= 0 ? "+" : ""}${reg.median_30d_pct}%)` : "") +
+    ` · Fear & Greed ${fg.value ?? "—"} (${fg.label ?? "—"}) · BTC 30d ${reg.btc_30d_pct ?? "—"}%`;
   document.getElementById("regime-note").textContent = reg.note || "";
 
   const when = data.generated_at ? new Date(data.generated_at).toUTCString() : "—";
@@ -515,6 +563,28 @@ renderWatchlist();
       <td class="mut" style="font-size:.76em" title="${r.tv_symbol ?? ""}">${r.exchange ?? "—"}</td>
     </tr>`;
   }).join("");
+
+  // Speculative-discovery list: DATA-THIN names ranked only against each other
+  const disc = data.discovery || [];
+  if (disc.length) {
+    document.getElementById("disc-card").style.display = "block";
+    document.getElementById("disc-meta").textContent =
+      `${disc.length} names passed the kill filters without any CEX listing or revenue coverage`;
+    document.getElementById("disc-rows").innerHTML = disc.map((r, i) => {
+      const rs = r.chg_30d_vs_btc;
+      const narr = (r.narratives || []).map(n => n.split("-")[0]).join(", ");
+      return `<tr>
+        <td class="r mut">${i + 1}</td>
+        <td><strong>${r.symbol}</strong> <span class="mut" style="font-size:.78em">${r.name ?? ""}</span></td>
+        <td class="r">${r.score}</td>
+        <td class="r">${fmtMcap(r.mcap)}</td>
+        <td class="r">${r.float_ratio != null ? Math.round(r.float_ratio * 100) + "%" : "—"}</td>
+        <td class="r ${rs == null ? "" : rs >= 0 ? "pos" : "neg"}">${rs != null ? (rs >= 0 ? "+" : "") + rs + "%" : "—"}</td>
+        <td class="r">${r.ath_drawdown_pct != null ? r.ath_drawdown_pct + "%" : "—"}</td>
+        <td class="narr">${narr || '<span class="mut">—</span>'}</td>
+      </tr>`;
+    }).join("");
+  }
 
   // TradingView watchlist download: EXCHANGE:SYMBOL feeds for the top 50
   const btn = document.getElementById("dl-btn");
