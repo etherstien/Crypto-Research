@@ -267,6 +267,7 @@
 </div>
 
 <script src="btc-daily.js"></script>
+<script src="eligibility.js"></script>
 <script>
 // Rendering for the BTC daily signal card. btcBrief comes from btc-daily.js
 // (classic script above). The card degrades to UNAVAILABLE when the nightly
@@ -347,7 +348,8 @@ async function renderCycle() {
     (w.in_window ? '<span class="neg">[IN WINDOW NOW]</span>'
      : w.days_to_end < 0 ? `<span style="color:var(--amber)">[CLOSED ${-w.days_to_end} day${w.days_to_end === -1 ? "" : "s"} ago — archived; current readings say nothing about what fired inside it]</span>`
      : `<span class="mut">(opens in ${w.days_to_start} days)</span>`);
-  document.getElementById("cycle-verdict").textContent = c.verdict || "";
+  document.getElementById("cycle-verdict").textContent = (c.rules_version >= 2 ? "" :
+    "[previous rule set — historical description, not a current instruction] ") + (c.verdict || "");
   const chip = s => s === "FIRED" ? '<span class="pos">&#9679; FIRED</span>'
     : s === "CLOSE" ? '<span style="color:var(--amber)">&#9679; CLOSE</span>'
     : s === "NA" ? '<span class="mut">&#9675; n/a</span>'
@@ -363,7 +365,10 @@ async function renderCycle() {
       `${g.closed}/4 closed · ${g.weeks_above_50w} wkly close${g.weeks_above_50w === 1 ? "" : "s"} above 50W EMA` +
       (g.ema50w ? ` ($${Number(g.ema50w).toLocaleString()})` : "");
     const gv = document.getElementById("gates-verdict");
-    gv.textContent = g.verdict || "";
+    // A verdict from a previous-rules payload is historical description, not a
+    // current instruction — prefix it so stale directives can't read as live.
+    gv.textContent = (c.rules_version >= 2 ? "" :
+      "[previous rule set — historical description, not a current instruction] ") + (g.verdict || "");
     gv.className = g.all_closed ? "pos" : (g.killed ? "neg" : "mut");
     const gchip = s => s === "CLOSED" ? '<span class="pos" style="font-weight:600">&#9679; CLOSED</span>'
       : s === "KILLED" ? '<span class="neg" style="font-weight:600">&#9679; KILLED</span>'
@@ -447,14 +452,13 @@ async function renderWatchlist() {
   // inputs are missing — no cycle.json means nothing upgrades past LADDER.
   const cyc = await loadJson("cycle.json");
   const cycFired = cyc?.fired ?? null, cycScored = cyc?.scored ?? 8;
-  const gatesAllClosed = cyc?.gates?.all_closed === true;
   const gatesClosed = cyc?.gates?.closed ?? 0;
-  const gatesKilled = cyc?.gates?.killed === true;
-  const g1Closed = (cyc?.gates?.gates || []).some(g => g.key === "g1" && g.status === "CLOSED");
-  const etf5 = (cyc?.metrics?.etf_last5 || []).reduce((a, f) => a + (f.net_usd_m || 0), 0);
-  const etf5Known = (cyc?.metrics?.etf_last5 || []).length > 0;
-  const demandEvidence = cyc != null && !gatesKilled &&
-    (gatesAllClosed || (g1Closed && etf5Known && etf5 > 0));
+  // One eligibility check (web/eligibility.js) shared by the score, the tier
+  // chips and the explanation text. It fails closed: previous-rules payloads,
+  // stale timestamps, unevaluated kill checks, malformed gates and incomplete
+  // or stale ETF sessions all freeze upgrades with a stated reason.
+  const elig = marketEligibility(cyc);
+  const demandEvidence = elig.eligible;
   const btcCg = cgData["bitcoin"] || null;
   const btc14 = btcCg?.price_change_percentage_14d_in_currency ?? null;
 
@@ -484,13 +488,9 @@ async function renderWatchlist() {
     return {tier, score: s, dd, c30, fails};
   }
   const mktTip = demandEvidence
-    ? "Market demand evidence present: range-breakout gate closed with positive 5-session ETF flows."
-    : (cyc == null
-       ? "cycle.json unavailable — upgrades frozen (missing critical input)."
-       : `No market demand evidence yet: range-breakout gate ${g1Closed ? "closed" : "not closed"}, ` +
-         `5-session ETF flows ${etf5Known ? (etf5 >= 0 ? "+" : "") + etf5.toFixed(0) + "M" : "n/a"}` +
-         `${gatesKilled ? "; gates KILLED (weekly close below realized price)" : ""}. ` +
-         `Context: ${cycFired}/${cycScored} bottom signals, ${gatesClosed}/4 gates.`);
+    ? `Market demand evidence present — qualified via: ${elig.path}.`
+    : `Upgrades frozen — ${elig.reasons.join("; ")}.` +
+      (cyc ? ` Context: ${cycFired}/${cycScored} bottom signals, ${gatesClosed}/4 gates.` : "");
   const tierChip = (t, fails) =>
     t === "BUY" ? `<span class="pos" style="font-weight:600" title="${mktTip}">&#9679; BUY</span>`
     : t === "LADDER" ? `<span style="color:var(--amber); font-weight:600" title="Deep discount and stabilized — but no market-level demand evidence, so first tranche at Pine ladder zones only. ${mktTip}">&#9684; LADDER ONLY</span>`
@@ -649,7 +649,8 @@ renderWatchlist();
     (reg.pct_positive_30d != null ? ` · ${reg.pct_positive_30d}% positive in USD` : "") +
     (reg.median_30d_pct != null ? ` (median ${reg.median_30d_pct >= 0 ? "+" : ""}${reg.median_30d_pct}%)` : "") +
     ` · Fear & Greed ${fg.value ?? "—"} (${fg.label ?? "—"}) · BTC 30d ${reg.btc_30d_pct ?? "—"}%`;
-  document.getElementById("regime-note").textContent = reg.note || "";
+  document.getElementById("regime-note").textContent = (data.rules_version >= 2 ? "" :
+    "[previous rule set — historical description, not a current instruction] ") + (reg.note || "");
 
   const when = data.generated_at ? new Date(data.generated_at).toUTCString() : "—";
   document.getElementById("meta").innerHTML =

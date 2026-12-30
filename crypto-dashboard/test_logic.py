@@ -78,8 +78,8 @@ g = res["gates"]
 check("A: gates KILLED (weekly close below realized price)", g["killed"] is True)
 check("A: no gate requires a fixed calendar event",
       all("FOMC" not in gg["detail"] and "PCE" not in gg["detail"] for gg in g["gates"]))
-check("A: cycle low recomputed from data (= min close, not $57,717)",
-      res["referee"]["cycle_low"] == round(min(daily_A[-450:]), 0),
+check("A: cycle low recomputed from COMPLETED closes (= min, not $57,717)",
+      res["referee"]["cycle_low"] == round(min(daily_A[:-1][-450:]), 0),
       f"cycle_low={res['referee']['cycle_low']}")
 check("A: window verdict makes no inside-window claim from current counts",
       "archived" in res["verdict"] and "valuation signal" not in res["verdict"].split("archived")[1][:120],
@@ -91,6 +91,7 @@ check("A: window verdict makes no inside-window claim from current counts",
 daily_B = daily_A[:-35] + [49000 + i * 20 for i in range(20)]   # quiet range
 range_high_B = max(daily_B[-30:])
 daily_B += [range_high_B + 400] * 13 + [range_high_B + 800, range_high_B + 900]
+daily_B += [range_high_B + 950]        # forming candle — gates must ignore it
 # weekly: closed weeks above realized price AND above a low 50W EMA
 weekly_B = [40000 + i * 60 for i in range(300)]                 # rising -> closes > EMA
 sth_B = range_high_B - 200                                      # reclaimed by last closes
@@ -256,6 +257,19 @@ check("SCR: DATA-THIN names in the discovery list",
 thn = next(r for r in scan["discovery"] if r["symbol"] == "THN")
 a95 = next((r for r in scan["rows"] if r["symbol"] == "A95"), None)  # unlisted but has revenue? a95 no listing (i>=90), no fees (i>=60) -> thin
 check("SCR: unlisted+no-revenue correctly classified thin", a95 is None)
+
+# ---------------------------------------------------------------------------
+# Forming-candle regression: Binance's last kline is the in-progress day; a
+# breakout that exists only in that candle must not close G1 (nor G3).
+# ---------------------------------------------------------------------------
+daily_intraday = daily_B[:-3] + [range_high_B + 900]   # spike only in forming
+stub_cycle(daily_intraday, weekly_B, 45000.0, sth_B,
+           {"chg_7d": -3.0, "chg_30d": -12.0, "source": "binance"},
+           fng_B, [0.00002] * 90, [], premium=0.05)
+res_F = cm.run_monitor()
+g1_F = next(g for g in res_F["gates"]["gates"] if g["key"] == "g1")
+check("F: forming-candle-only breakout does NOT close G1", g1_F["status"] == "OPEN",
+      g1_F["value"])
 
 print()
 print("FAILED:" if FAIL else "ALL PASSED", FAIL if FAIL else f"({len(FAIL)} failures)")
